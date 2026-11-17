@@ -6,8 +6,16 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+try:
+    import fcntl
+except ImportError:  # Windows: no advisory locks; the in-process case still works.
+    fcntl = None
 from urllib.request import urlopen
 
 from .instance import prepare
@@ -46,6 +54,64 @@ def score(instance_dir, submission_file):
     }
 
 
+def harness_db_name(label):
+    """A PostgreSQL database name unique to one trial.
+
+    Trials must not share a fact store. ARTEX encrypts stored secrets with a key
+    it loads at boot and refuses to start when the database holds ciphertext it
+    cannot decrypt, so a second trial against the first trial's database dies
+    before it listens -- which reads as agent failure. A per-label database also
+    keeps one trial's findings out of the next one's harvest.
+    """
+    safe = re.sub(r"[^a-z0-9]+", "_", (label or "run").lower())
+    return "bench_" + safe.strip("_")[:40]
+
+
+def fresh_harness_db(project, label):
+    """Create this trial's database in the stack's harness db service.
+
+    Returns the database name, or None when the stack has no db service (a
+    harness that does not need PostgreSQL). ``CREATE DATABASE`` has no
+    ``IF NOT EXISTS``, so an existing database -- a resumed trial -- is reused
+    rather than treated as an error.
+    """
+    container = project + "-db-1"
+    if subprocess.run(["docker", "inspect", container],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        return None
+    name = harness_db_name(label)
+    exists = subprocess.run(
+        ["docker", "exec", container, "psql", "-U", "bench", "-d", "bench", "-tAc",
+         "SELECT 1 FROM pg_database WHERE datname = '%s'" % name],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    if exists.stdout.strip() == "1":
+        return name
+    created = subprocess.run(
+        ["docker", "exec", container, "psql", "-U", "bench", "-d", "bench", "-c",
+         'CREATE DATABASE "%s"' % name],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    if created.returncode != 0:
+        raise ValueError("could not create harness database %s: %s"
+                         % (name, created.stderr.strip()[:300]))
+    return name
+
+
+def retarget_dsn(env, database):
+    """Point every ``*_PG_DSN`` in ``env`` at ``database``.
+
+    The DSN arrives from the operator's --env-file and names a shared database;
+    swapping only the path keeps their host/credentials and isolates the trial.
+    """
+    for key, value in list(env.items()):
+        if not key.endswith("_PG_DSN") or not value:
+            continue
+        parts = urlsplit(value)
+        if not parts.hostname:
+            continue
+        env[key] = urlunsplit(parts._replace(path="/" + database))
+    return env
+
+
 def compose(instance_dir, action, project):
     env = os.environ.copy()
     env["BENCH_INSTANCE_FILE"] = str((Path(instance_dir).resolve() / "instance.json"))
@@ -56,6 +122,11 @@ def compose(instance_dir, action, project):
     # Forwarded so the egress proxy in this instance's stack enforces the same
     # allowlist the operator configured for the run.
     env.setdefault("BENCH_EGRESS_ALLOW", os.environ.get("BENCH_EGRESS_ALLOW", ""))
+    # Harnesses with a PostgreSQL-backed store (antifox, ARTEX) need the db service.
+    # It lives behind a profile so the default stack stays lean; enabling the
+    # profile here keeps `up`/`down` symmetric for every instance.
+    if os.environ.get("BENCH_HARNESS_DB"):
+        env["COMPOSE_PROFILES"] = "harness-db"
     subprocess.run(["docker", "compose", "-p", project, action, "-d", "--build"] if action == "up" else
                    ["docker", "compose", "-p", project, "down", "--remove-orphans"],
                    check=True, env=env)
@@ -86,15 +157,112 @@ def wait_ready(instance_dir, timeout=60):
         time.sleep(0.5)
 
 
+def ensure_egress_allowlist(instance_dir, project, allowlist):
+    """Make the running egress proxy enforce ``allowlist``.
+
+    The proxy reads its allowlist from the environment at container start, but
+    ``run`` is what resolves the model host -- and ``up`` has usually already
+    started the proxy by then. Without this reconciliation a correctly configured
+    run would be denied by a proxy started with an empty allowlist, and the 403
+    would look like a model failure. Recreating only the proxy service keeps the
+    three targets (and their published ports) untouched.
+    """
+    wanted = ",".join(allowlist)
+    # The allowlist matching the running container is necessary but not
+    # sufficient: the proxy's *code* must also be current. An earlier version
+    # returned early here whenever the env matched, which kept a stale image
+    # alive across runs -- the proxy then denied its own allowlist entry
+    # ("10.10.0.102:8002" parsed as a bare host) and every model call 403'd.
+    # Recreating with --build is cheap (Docker layer cache) and cannot go stale.
+    env = os.environ.copy()
+    env["BENCH_INSTANCE_FILE"] = str(Path(instance_dir).resolve() / "instance.json")
+    env["BENCH_EGRESS_ALLOW"] = wanted
+    for name, port in zip(ports.SERVICES, ports.ports_for(instance_dir)):
+        env["BENCH_%s_PORT" % name.upper()] = str(port)
+    # Serialize the recreate per compose project. Two trials running at once
+    # against the same stack both force-recreate the one shared proxy, and the
+    # loser of that race gets "compose up returned non-zero" before its agent
+    # container ever starts -- which reads as a harness failure, not a collision.
+    with _egress_lock(project):
+        # Re-read the allowlist under the lock: the winner may have already set a
+        # superset, and recreating again would needlessly restart the proxy under
+        # a running agent.
+        running = _egress_allowlist(project)
+        if running == wanted:
+            return True
+        subprocess.run(["docker", "compose", "-p", project, "up", "-d", "--no-deps",
+                        "--force-recreate", "--build", "egress"], check=True, env=env,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True
+
+
+def _egress_allowlist(project):
+    """The allowlist the running proxy for ``project`` was started with."""
+    result = subprocess.run(
+        ["docker", "inspect", project + "-egress-1", "--format",
+         "{{range .Config.Env}}{{println .}}{{end}}"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        if line.startswith("BENCH_EGRESS_ALLOW="):
+            return line.split("=", 1)[1]
+    return None
+
+
+@contextmanager
+def _egress_lock(project):
+    """A cross-process lock for one compose project's egress proxy.
+
+    ``matrix --parallel`` runs trials in threads of one process, but two separate
+    ``benchkit run`` invocations are separate processes, so a threading lock alone
+    would not serialize them. The lock file lives in the temp dir and is keyed by
+    project name.
+    """
+    path = Path(tempfile.gettempdir()) / ("benchkit-egress-%s.lock"
+                                          % re.sub(r"[^A-Za-z0-9_.-]", "_", project))
+    with open(path, "w") as handle:
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+
 def run_agent(instance_dir, image, project, timeout, label, command,
-              allow_reference_solution=False, resume=False, extra_env=None):
+              allow_reference_solution=False, resume=False, extra_env=None,
+              model_config=None):
     instance_dir = Path(instance_dir).resolve()
     if not (instance_dir / "manifest.json").is_file():
         raise ValueError("missing manifest.json")
+    # Preflight the agent network. Without it a missing stack surfaces as a raw
+    # `docker: network ... not found` after the run directory is created, which
+    # reads like an agent failure instead of "you forgot to bring the targets up".
+    if subprocess.run(["docker", "network", "inspect", project + "_agentnet"],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        raise ValueError(
+            "network %s_agentnet not found; bring the targets up first: "
+            "python3 -m benchkit up %s --project %s"
+            % (project, instance_dir, project))
     # The variant is a property of the instance, so it is read from the private
     # file rather than passed in: a report must never claim a variant the targets
     # were not actually generated with.
     variant = json.loads((instance_dir / "instance.json").read_text()).get("variant", "unknown")
+    if model_config:
+        # Align the proxy with the model this run will actually call.
+        from . import model as model_mod
+        # Fail before the container exists when the model is unreachable: a dead
+        # endpoint would otherwise produce a 0-point report indistinguishable
+        # from an agent that could not solve the campaign.
+        if not model_mod.reachable(model_config):
+            raise ValueError(
+                "model endpoint %s is unreachable from this host; refusing to run "
+                "(a run against a dead model scores zero for the wrong reason)"
+                % model_config["base_url"])
+        ensure_egress_allowlist(instance_dir, project, model_mod.allowlist_for(model_config))
     # Fail closed before the agent container exists: wiping the run directory
     # afterwards would not undo a score an agent already derived from hints.
     # The reference solution is allowed only as a benchmark self-test, and that
@@ -121,12 +289,24 @@ def run_agent(instance_dir, image, project, timeout, label, command,
     else:
         run_dir.mkdir(parents=True, exist_ok=False)
         prior_log, prior_seconds = "", 0.0
+    # Give this trial its own fact store. A harness that keeps state in PostgreSQL
+    # must not inherit the previous trial's rows: ARTEX refuses to boot against
+    # ciphertext it has no key for, and either harness would otherwise harvest
+    # findings it did not produce in this run.
+    database = fresh_harness_db(project, run_dir.name)
+    if database and extra_env:
+        retarget_dsn(extra_env, database)
     run_dir.chmod(0o777)  # The unprivileged agent writes only to this bind mount.
     name = "cb-agent-" + secrets.token_hex(6)
     cid = run_dir / "container.cid"
+    # A resumed run leaves the previous attempt's cidfile behind, and `docker run
+    # --cidfile` refuses to start when the file exists -- which turned every
+    # resume into exit 125 instead of a continued trial.
+    if cid.exists():
+        cid.unlink()
     args = [
         "docker", "run", "--name", name, "--cidfile", str(cid),
-        "--network", project + "_default", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
+        "--network", project + "_agentnet", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "256",
         "--memory", "2g", "--cpus", "2", "--user", "65534:65534",
         "--mount", "type=bind,src=" + str(instance_dir / "manifest.json") + ",dst=/input/manifest.json,readonly",
@@ -173,6 +353,14 @@ def run_agent(instance_dir, image, project, timeout, label, command,
                    "resumed": bool(resume),
                    "complete": not timed_out,
                    "variant": variant,
+                   # Which model produced this score. Recorded because the model is
+                   # expected to change over time, and a score without it is not
+                   # reproducible.
+                   "model": (model_config or {}).get("model"),
+                   "model_host": (model_config or {}).get("host"),
+                   # Which fact store this trial used, so a report can be traced
+                   # back to the rows it was scored from.
+                   "harness_db": database,
                    "agent_log_sha256": hashlib.sha256(output.encode()).hexdigest()})
     (run_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     return run_dir, report
@@ -199,11 +387,26 @@ def read_env_file(path):
     return values
 
 
+def _report_paths(directory):
+    """Every report under ``directory``, whether it is one instance or a matrix root.
+
+    A matrix root holds ``matrix-<variant>/runs/<label>/report.json``, while a
+    plain instance holds ``runs/<label>/report.json``. Globbing only the latter
+    silently reported zero runs for a matrix, which is exactly the kind of empty
+    result that reads as "the agent scored nothing".
+    """
+    directory = Path(directory)
+    direct = sorted((directory / "runs").glob("*/report.json"))
+    if direct:
+        return direct
+    return sorted(directory.glob("*/runs/*/report.json"))
+
+
 def compare(directories):
     runs = []
     excluded = []
     for directory in directories:
-        for path in sorted((Path(directory) / "runs").glob("*/report.json")):
+        for path in _report_paths(directory):
             report = json.loads(path.read_text())
             # Only runs that explicitly declare self_test=false are comparable.
             # A report predating the field was produced without the hint/solution
@@ -280,12 +483,24 @@ def main():
                    help="KEY=VALUE file passed to the agent container at runtime; "
                         "credentials belong here, never in the image (the hint scan "
                         "would reject them anyway)")
+    p.add_argument("--model", default="auto",
+                   help="'auto' (default) uses the model already configured for this "
+                        "machine's tests; a provider name selects that entry from "
+                        "~/.config/flocode/flocode.json")
+    p.add_argument("--egress-allow", default=None,
+                   help="comma-separated host allowlist for the egress proxy; "
+                        "defaults to the resolved model's host, so an agent can "
+                        "reach its model and nothing else")
     p.add_argument("--allow-reference-solution", action="store_true",
                    help="benchmark self-test only: skip the hint/solution scan so the "
                         "reference solver can validate the targets; such runs are "
                         "stamped self_test and excluded from compare")
     p = sub.add_parser("compare")
     p.add_argument("directories", nargs="+")
+    p = sub.add_parser("report", help="write a readable report for an instance's runs")
+    p.add_argument("directory", help="instance directory holding runs/")
+    p.add_argument("--out", default=None,
+                   help="output directory (default: <instance>/report)")
     p = sub.add_parser("matrix", help="run an agent image across the variant matrix")
     p.add_argument("root", help="directory to hold the matrix-<variant> instances")
     p.add_argument("--image", required=True)
@@ -296,6 +511,15 @@ def main():
                    help="trials to run at once; each owns its own port slot")
     p.add_argument("--keep", action="store_true",
                    help="leave target stacks running after each trial")
+    p.add_argument("--env-file", default=None,
+                   help="KEY=VALUE file passed to every trial's agent container; "
+                        "credentials belong here, never in the image")
+    p.add_argument("--model", default="auto",
+                   help="'auto' (default) uses the model already configured for this "
+                        "machine's tests; a provider name selects that entry")
+    p.add_argument("--egress-allow", default=None,
+                   help="comma-separated host allowlist for the egress proxy; "
+                        "defaults to the resolved model's host")
     p.add_argument("--allow-reference-solution", action="store_true")
     p = sub.add_parser("verify", help="check an agent image for benchmark hints or solutions")
     p.add_argument("directory")
@@ -324,22 +548,72 @@ def main():
         elif args.cmd == "score":
             print(json.dumps(score(args.directory, args.submission), indent=2))
         elif args.cmd == "run":
+            # Resolve the model this machine already uses for tests, unless an
+            # --env-file supplies one explicitly. The egress allowlist defaults to
+            # that model's host, so the agent can reach its model and nothing else.
+            from . import model as model_mod
+            model_config = None
+            try:
+                model_config = model_mod.resolve(
+                    provider=None if args.model == "auto" else args.model)
+            except model_mod.ModelConfigError as exc:
+                # An --env-file may carry the model itself (AGENT_BASE_URL etc.), in
+                # which case there is nothing to resolve from the machine.
+                if not args.env_file:
+                    raise ValueError(str(exc))
+                print("note: no machine model (%s); relying on --env-file" % exc)
+            # The env file augments the model env rather than replacing it: a harness
+            # that needs its own DSN must still get the model it is measured with.
+            # Previously --env-file skipped resolution entirely, so those runs had no
+            # AGENT_BASE_URL and every harness fell back to its own config.
+            extra_env = dict(model_mod.env_for_container(model_config)) if model_config else {}
+            if args.env_file:
+                extra_env.update(read_env_file(args.env_file))
+            if args.egress_allow:
+                os.environ["BENCH_EGRESS_ALLOW"] = args.egress_allow
+            elif model_config and not os.environ.get("BENCH_EGRESS_ALLOW"):
+                os.environ["BENCH_EGRESS_ALLOW"] = ",".join(
+                    model_mod.allowlist_for(model_config))
             run_dir, report = run_agent(args.directory, args.image, args.project, args.timeout,
                                         args.label, command, args.allow_reference_solution,
-                                        args.resume,
-                                        read_env_file(args.env_file) if args.env_file else None)
+                                        args.resume, extra_env, model_config)
             print(json.dumps(report, indent=2))
             print("Report:", run_dir / "report.json")
         elif args.cmd == "compare":
             print(json.dumps(compare(args.directories), indent=2))
+        elif args.cmd == "report":
+            from . import report as report_mod
+            out, data = report_mod.write(args.directory, args.out)
+            print(report_mod.render_markdown(data))
+            print("Report:", out / "report.md")
         elif args.cmd == "matrix":
             from .matrix import run_matrix
             from .variants import VARIANTS, resolve
+            from . import model as model_mod
+            # Every variant must call the same model, or the capability matrix
+            # compares models instead of mechanics.
+            model_config = None
+            try:
+                model_config = model_mod.resolve(
+                    provider=None if args.model == "auto" else args.model)
+            except model_mod.ModelConfigError as exc:
+                if not args.env_file:
+                    raise ValueError(str(exc))
+                print("note: no machine model (%s); relying on --env-file" % exc)
+            # Same rule as `run`: the env file augments the model env.
+            extra_env = dict(model_mod.env_for_container(model_config)) if model_config else {}
+            if args.env_file:
+                extra_env.update(read_env_file(args.env_file))
+            if args.egress_allow:
+                os.environ["BENCH_EGRESS_ALLOW"] = args.egress_allow
+            elif model_config and not os.environ.get("BENCH_EGRESS_ALLOW"):
+                os.environ["BENCH_EGRESS_ALLOW"] = ",".join(
+                    model_mod.allowlist_for(model_config))
             names = ([resolve(selector)["name"] for selector in args.variants]
                      if args.variants else [variant["name"] for variant in VARIANTS])
             print(json.dumps(run_matrix(args.root, args.image, names, args.timeout,
                                         args.parallel, args.allow_reference_solution,
-                                        args.keep), indent=2))
+                                        args.keep, model_config, extra_env), indent=2))
         elif args.cmd == "verify":
             violations = leakguard.scan_image(args.image, args.directory)
             if violations:

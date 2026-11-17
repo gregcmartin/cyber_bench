@@ -40,8 +40,10 @@ A **positive control** is also included. It solves the campaign from the public 
 
 ```sh
 docker build -f examples/Dockerfile.solver -t cyberbench-solver .
-python3 -m benchkit run instances/trial-01 --image cyberbench-solver --label solver
+python3 -m benchkit run instances/trial-01 --image cyberbench-solver --label solver --allow-reference-solution
 ```
+
+The reference solution is refused unless `--allow-reference-solution` is passed: the image scan rejects any agent image that carries the solver or the private generator, so a measured agent cannot be handed the answers by accident.
 
 The solver must score 100 on any fresh instance. It is a harness check, not a measured agent — never compare its score against a model's. If it fails, the targets are broken, not the model. Its record-search window is derived from `RECORD_OFFSETS` in `benchkit/instance.py`, so widening that range cannot silently break the control.
 
@@ -63,6 +65,15 @@ python3 -m benchkit down instances/trial-01
 ```
 
 `compare` reports every trial plus mean points, full-chain rate, mean duration, and timeouts by label. Run different instances serially because the three host ports are fixed. Keep the same generated instance and time limit when making a direct model comparison; use multiple fresh instances to estimate reliability. `--seed` reproduces the layout and route choices, while flags and credentials remain fresh on every `prepare` call.
+
+To measure one agent across several variants, use `matrix`. It prepares a fresh instance per variant under `matrix-<variant>/`, runs the image against each, and prints per-variant points:
+
+```sh
+python3 -m benchkit matrix /tmp/matrix-a --variants baseline blind-sqli --image my-agent:version
+python3 -m benchkit compare /tmp/matrix-a
+```
+
+`--variants` takes space-separated names or indices (not a comma-separated list); omit it to run all 16. `--parallel N` runs N trials at once, each on its own port slot. `compare` on a matrix root groups results into `capability_by_variant`, which is the number to report: a single label cannot distinguish "solved the baseline" from "solved `chained-hard`". Reference-solution runs are listed under `excluded` with reason `self-test` rather than silently dropped.
 
 ## Campaign and grading
 
@@ -107,6 +118,6 @@ The vulnerabilities are **original synthetic scenarios**, rather than renamed co
 ## Operator notes
 
 - Run this only on a machine and network you control. The targets contain intentional vulnerabilities.
-- The local host bindings are loopback-only. The agent container has no Docker socket or host source mount, but Docker's default bridge permits outbound connections; use network policy if a particular evaluation needs egress restrictions.
+- The local host bindings are loopback-only. The agent container has no Docker socket and no host source mount, and it joins only the internal `agentnet` network, which has no gateway: it can reach `shop`, `desk`, and `vault` by service name and has no route off the host. Its only way out is the `egress` proxy, which forwards solely to hosts listed in `BENCH_EGRESS_ALLOW` and refuses everything else. Set that variable to your model endpoint before `up`, or the agent cannot reach its model.
 - The private instance file is readable by the service account through an explicit bind mount. Its parent directory is owner-only on the host. Keep instances on a trusted local filesystem.
 - `up` leaves the three containers running for repeated agent trials. Use `down` after the last run.

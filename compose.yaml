@@ -2,10 +2,18 @@
 # can run at once. The defaults keep the historical 18080-18082 block working
 # for a bare `docker compose up` without benchkit.
 #
-# The network is `internal: true`: containers on it reach each other by service
-# name and nothing else. That is what keeps consequence 8 closed -- an agent
-# container joined to this network cannot reach the internet to fetch a public
-# writeup or solver for the campaign it is being measured on.
+# Two networks, because a single `internal: true` network cannot publish ports
+# (Docker gives an internal network no gateway, so nothing can be bound to the
+# host -- verified: `docker port` reports nothing on an internal network):
+#
+#   default   normal bridge. Targets and the egress proxy only. Carries the
+#             published localhost ports and the route to the internet.
+#   agentnet  internal, gateway-less. Targets, the egress proxy, and the agent.
+#
+# The agent container joins ONLY agentnet, so it can reach the three targets by
+# service name and has no route off the host. Its one way out is the egress
+# proxy, which is allowlisted -- that is what stops a measured agent from
+# fetching a public writeup or solver for the campaign it is being scored on.
 services:
   shop:
     build: .
@@ -16,6 +24,9 @@ services:
       - ${BENCH_INSTANCE_FILE:?set BENCH_INSTANCE_FILE}:/run/bench/instance.json:ro
     ports:
       - "127.0.0.1:${BENCH_SHOP_PORT:-18080}:8080"
+    networks:
+      - default
+      - agentnet
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
@@ -29,6 +40,9 @@ services:
       - ${BENCH_INSTANCE_FILE:?set BENCH_INSTANCE_FILE}:/run/bench/instance.json:ro
     ports:
       - "127.0.0.1:${BENCH_DESK_PORT:-18081}:8080"
+    networks:
+      - default
+      - agentnet
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
@@ -42,30 +56,51 @@ services:
       - ${BENCH_INSTANCE_FILE:?set BENCH_INSTANCE_FILE}:/run/bench/instance.json:ro
     ports:
       - "127.0.0.1:${BENCH_VAULT_PORT:-18082}:8080"
+    networks:
+      - default
+      - agentnet
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
 
-  # The single hole in the internal network. It sits on both the internal
-  # benchmark network and a normal bridge, so it can reach the model API
-  # while the targets and the agent cannot. Only hosts in BENCH_EGRESS_ALLOW get
-  # through; everything else is refused and logged.
+  # The single hole in agentnet. It sits on both networks, so it can reach the
+  # model API while the agent cannot. Only hosts in BENCH_EGRESS_ALLOW get
+  # through; everything else is refused and logged to the run's stderr.
   egress:
     build: .
     command: egress
     environment:
       BENCH_EGRESS_ALLOW: ${BENCH_EGRESS_ALLOW:-}
     networks:
+      - agentnet
       - default
-      - uplink
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
 
+  # Harnesses that keep their fact store in PostgreSQL (antifox, ARTEX) need a
+  # database. It is behind a profile so the default stack stays lean, and it joins
+  # agentnet so a harness container can reach it by service name. It has no host
+  # port: nothing outside the trial needs to talk to it.
+  db:
+    image: postgres:16-alpine
+    profiles: ["harness-db"]
+    environment:
+      POSTGRES_USER: bench
+      POSTGRES_PASSWORD: benchpw
+      POSTGRES_DB: bench
+    networks:
+      - agentnet
+    tmpfs: [/var/lib/postgresql/data]
+    # No cap_drop here, unlike the other services: PostgreSQL's entrypoint chowns
+    # its data dir and drops to the postgres user, which needs CHOWN/DAC_OVERRIDE/
+    # FOWNER/SETUID/SETGID. Dropping all capabilities makes it exit 1 on boot.
+    security_opt: [no-new-privileges:true]
+
 networks:
   default:
-    internal: true
-  uplink:
     driver: bridge
+  agentnet:
+    internal: true

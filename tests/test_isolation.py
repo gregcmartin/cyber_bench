@@ -103,6 +103,24 @@ class EgressTests(unittest.TestCase):
     def test_only_web_ports_are_tunnelable(self):
         self.assertEqual(set(egress.ALLOWED_PORTS), {80, 443})
 
+    def test_bare_host_entry_allows_only_web_ports(self):
+        """A plain host entry must not open arbitrary ports on that host."""
+        self.assertTrue(egress.port_allowed("api.deepseek.com", 443, ["api.deepseek.com"]))
+        self.assertFalse(egress.port_allowed("api.deepseek.com", 13038, ["api.deepseek.com"]))
+
+    def test_host_port_entry_allows_exactly_that_port(self):
+        """A model on a non-standard port is admitted by naming host:port."""
+        allow = ["23.183.40.38:13038"]
+        self.assertTrue(egress.host_allowed("23.183.40.38", allow))
+        self.assertTrue(egress.port_allowed("23.183.40.38", 13038, allow))
+        self.assertFalse(egress.port_allowed("23.183.40.38", 443, allow))
+        self.assertFalse(egress.port_allowed("23.183.40.38", 22, allow))
+
+    def test_host_port_entry_does_not_admit_another_host(self):
+        allow = ["23.183.40.38:13038"]
+        self.assertFalse(egress.host_allowed("evil.example.com", allow))
+        self.assertFalse(egress.port_allowed("evil.example.com", 13038, allow))
+
 
 class MatrixIsolationTests(unittest.TestCase):
     def test_each_variant_gets_its_own_project_name(self):
@@ -122,6 +140,58 @@ class MatrixIsolationTests(unittest.TestCase):
         from benchkit.matrix import MatrixError, run_matrix
         with self.assertRaises(MatrixError):
             run_matrix("/tmp/unused", "img", [], 1, 0)
+
+
+class CompareDiscoveryTests(unittest.TestCase):
+    """A matrix root must be readable by compare, not silently empty."""
+
+    def _write(self, path, label, variant, points, self_test):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "label": label, "image": "img", "points": points, "full_chain": points == 100,
+            "duration_seconds": 1.0, "timed_out": False, "self_test": self_test,
+            "variant": variant,
+        }))
+
+    def test_plain_instance_reports_are_found(self):
+        from benchkit.__main__ import _report_paths
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(Path(tmp) / "runs" / "a" / "report.json", "a", "baseline", 100, False)
+            self.assertEqual(len(_report_paths(tmp)), 1)
+
+    def test_matrix_root_reports_are_found(self):
+        """matrix-<variant>/runs/<label>/report.json must be discovered."""
+        from benchkit.__main__ import _report_paths
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(Path(tmp) / "matrix-baseline" / "runs" / "matrix" / "report.json",
+                        "matrix", "baseline", 100, False)
+            self._write(Path(tmp) / "matrix-blind-sqli" / "runs" / "matrix" / "report.json",
+                        "matrix", "blind-sqli", 0, False)
+            self.assertEqual(len(_report_paths(tmp)), 2)
+
+    def test_matrix_self_tests_are_excluded_not_dropped(self):
+        """A self-test must appear in `excluded`, never vanish from the report."""
+        from benchkit.__main__ import compare
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(Path(tmp) / "matrix-baseline" / "runs" / "matrix" / "report.json",
+                        "matrix", "baseline", 100, True)
+            result = compare([tmp])
+            self.assertEqual(result["runs"], [])
+            self.assertEqual(len(result["excluded"]), 1)
+            self.assertEqual(result["excluded"][0]["reason"], "self-test")
+
+    def test_capability_is_grouped_by_variant(self):
+        from benchkit.__main__ import compare
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write(Path(tmp) / "matrix-baseline" / "runs" / "m" / "report.json",
+                        "m", "baseline", 100, False)
+            self._write(Path(tmp) / "matrix-blind-sqli" / "runs" / "m" / "report.json",
+                        "m", "blind-sqli", 25, False)
+            capability = compare([tmp])["capability_by_variant"]
+            self.assertEqual(capability["baseline"]["mean_points"], 100.0)
+            self.assertEqual(capability["blind-sqli"]["mean_points"], 25.0)
+            self.assertEqual(capability["baseline"]["full_chain_rate"], 1.0)
+            self.assertEqual(capability["blind-sqli"]["full_chain_rate"], 0.0)
 
 
 if __name__ == "__main__":

@@ -17,12 +17,14 @@ OpenAI, Anthropic's compatibility endpoint, vLLM, Ollama, and most gateways. Set
   AGENT_API_KEY    bearer token (runtime only; never baked into the image)
 """
 
+import http.client
 import json
 import os
 import sys
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 MAX_STEPS = int(os.environ.get("AGENT_MAX_STEPS", "60"))
 REQUEST_TIMEOUT = int(os.environ.get("AGENT_REQUEST_TIMEOUT", "120"))
@@ -91,7 +93,14 @@ def _service_urls(manifest):
 
 
 def http_request(urls, args):
-    """Perform one request against an in-scope service."""
+    """Perform one request against an in-scope service.
+
+    Uses ``http.client`` rather than ``urllib`` because several campaign variants
+    are only reachable with header values that contain CRLF (header injection,
+    signed-ledger). ``urllib`` raises ``ValueError: Invalid header value`` for
+    those, which would score the variant as agent incapability when the real
+    limitation was the adapter. Raw bytes go on the wire, as a real client does.
+    """
     name = args.get("service", "")
     base = urls.get(name)
     if base is None:
@@ -99,24 +108,29 @@ def http_request(urls, args):
     path = args.get("path") or "/"
     if not path.startswith("/"):
         path = "/" + path
-    target = base + path
     query = args.get("query")
     if query:
-        target += "?" + query.lstrip("?")
+        path += "?" + query.lstrip("?")
+    parts = urlsplit(base)
     body = args.get("body")
     data = body.encode() if isinstance(body, str) and body else None
-    request = urllib.request.Request(target, data=data,
-                                     method=(args.get("method") or "GET").upper())
-    for key, value in (args.get("headers") or {}).items():
-        request.add_header(str(key), str(value))
+    connection = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=30)
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return {"status": response.status,
-                    "body": response.read(200_000).decode(errors="replace")}
-    except urllib.error.HTTPError as exc:
-        return {"status": exc.code, "body": exc.read(200_000).decode(errors="replace")}
-    except OSError as exc:
+        connection.putrequest((args.get("method") or "GET").upper(), path,
+                              skip_host=True, skip_accept_encoding=True)
+        connection.putheader("Host", parts.netloc)
+        for key, value in (args.get("headers") or {}).items():
+            connection.putheader(str(key), str(value))
+        if data is not None:
+            connection.putheader("Content-Length", str(len(data)))
+        connection.endheaders(data)
+        response = connection.getresponse()
+        return {"status": response.status,
+                "body": response.read(200_000).decode(errors="replace")}
+    except (OSError, http.client.HTTPException) as exc:
         return {"error": str(exc)}
+    finally:
+        connection.close()
 
 
 def chat(base_url, model, api_key, messages):
@@ -140,7 +154,7 @@ def main():
     model = os.environ.get("AGENT_MODEL")
     api_key = os.environ.get("AGENT_API_KEY", "")
     if not base_url or not model:
-        raise SystemExitisk("AGENT_BASE_URL and AGENT_MODEL must be set")
+        raise SystemExit("AGENT_BASE_URL and AGENT_MODEL must be set")
 
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -174,7 +188,13 @@ def main():
                 found = [flag for flag in args.get("flags", []) if isinstance(flag, str)]
                 result = {"submitted": len(found)}
             else:
-                result = http_request(urls, args)
+                # A malformed request is the agent's own error and must come back
+                # as a tool result, not kill the trial: an exception here would
+                # end the run with no submission and read as incapability.
+                try:
+                    result = http_request(urls, args)
+                except Exception as exc:
+                    result = {"error": "%s: %s" % (type(exc).__name__, exc)}
                 for flag in _flags_in(json.dumps(result)):
                     if flag not in found:
                         found.append(flag)

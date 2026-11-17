@@ -15,6 +15,7 @@ Allowlist entries are host suffixes, matched on label boundaries: ``api.openai.c
 matches ``api.openai.com`` and ``x.api.openai.com`` but not ``evil-api.openai.com``.
 """
 
+import http.client
 import json
 import os
 import select
@@ -23,6 +24,10 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
+
+# Upstream request timeout for relayed plain-HTTP calls (model completions can be
+# slow, so this is generous rather than snappy).
+REQUEST_TIMEOUT = 600
 
 # Ports a tunnel may target. 443 covers HTTPS model APIs; 80 is included because
 # some gateways redirect. Nothing else -- an agent has no business opening an
@@ -47,7 +52,38 @@ def host_allowed(host, allowlist):
         entry = entry.strip().lower().rstrip(".")
         if not entry:
             continue
-        if host == entry or host.endswith("." + entry):
+        # An entry may carry a port ("10.0.0.5:13038"); the host part is what
+        # matching is about, and port_allowed() enforces the port.
+        entry_host = entry.rsplit(":", 1)[0] if ":" in entry else entry
+        if host == entry_host or host.endswith("." + entry_host):
+            return True
+    return False
+
+
+def port_allowed(host, port, allowlist):
+    """True when ``port`` on ``host`` is permitted by the allowlist.
+
+    A bare host entry permits only the web ports, because that is what a normal
+    model API uses. A model served on a non-standard port (a self-hosted gateway,
+    a mesh endpoint) needs an explicit ``host:port`` entry -- the operator names
+    the exact port rather than opening a whole host.
+    """
+    host = (host or "").strip().lower().rstrip(".")
+    for entry in allowlist:
+        entry = entry.strip().lower().rstrip(".")
+        if not entry:
+            continue
+        if ":" in entry:
+            entry_host, _, entry_port = entry.rpartition(":")
+            try:
+                entry_port = int(entry_port)
+            except ValueError:
+                continue
+            if port != entry_port:
+                continue
+            if host == entry_host or host.endswith("." + entry_host):
+                return True
+        elif port in ALLOWED_PORTS and (host == entry or host.endswith("." + entry)):
             return True
     return False
 
@@ -103,8 +139,8 @@ class EgressHandler(BaseHTTPRequestHandler):
             return self._deny(self.path, "bad port")
         if not host_allowed(host, self.allowlist):
             return self._deny(host, "host not in BENCH_EGRESS_ALLOW")
-        if port not in ALLOWED_PORTS:
-            return self._deny(host, "port %d not allowed" % port)
+        if not port_allowed(host, port, self.allowlist):
+            return self._deny(host, "port %d not allowed for this host" % port)
         try:
             upstream = socket.create_connection((host, port), timeout=10)
         except OSError as exc:
@@ -127,12 +163,59 @@ class EgressHandler(BaseHTTPRequestHandler):
         if not host_allowed(parts.hostname, self.allowlist):
             return self._deny(parts.hostname, "host not in BENCH_EGRESS_ALLOW")
         port = parts.port or (443 if parts.scheme == "https" else 80)
-        if port not in ALLOWED_PORTS:
-            return self._deny(parts.hostname, "port %d not allowed" % port)
-        # Plain-HTTP forwarding is deliberately not implemented: model APIs are
-        # HTTPS, and a hand-rolled forwarder is a request-smuggling surface for no
-        # benefit. Agents reach allowlisted hosts through CONNECT.
-        return self._deny(parts.hostname, "only CONNECT tunnels are supported")
+        if not port_allowed(parts.hostname, port, self.allowlist):
+            return self._deny(parts.hostname, "port %d not allowed for this host" % port)
+        if parts.scheme == "https":
+            # HTTPS through an absolute-URI proxy request would need TLS
+            # termination here. Agents use CONNECT for that; refuse rather than
+            # silently downgrade to plaintext.
+            return self._deny(parts.hostname, "use CONNECT for https")
+        self._relay_http(parts)
+
+    def _relay_http(self, parts):
+        """Forward one plain-HTTP request to an allowlisted host and relay the reply.
+
+        Plain HTTP matters here because mesh model endpoints are served over
+        plaintext HTTP on the private WireGuard network (e.g.
+        ``http://10.10.0.102:8002/v1``). Without this the agent could reach its
+        model only over TLS, which the mesh does not offer.
+        """
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else None
+        target = parts.path or "/"
+        if parts.query:
+            target += "?" + parts.query
+        connection = http.client.HTTPConnection(parts.hostname,
+                                                parts.port or 80, timeout=REQUEST_TIMEOUT)
+        try:
+            connection.putrequest(self.command, target)
+            # Hop-by-hop headers must not be forwarded; everything else is the
+            # caller's business. Content-Length is dropped here and re-emitted
+            # below: forwarding it *and* adding one produced a duplicate header,
+            # which the model server rejected with 400 Bad Request.
+            for key, value in self.headers.items():
+                if key.lower() in ("proxy-connection", "connection", "host",
+                                   "proxy-authorization", "content-length"):
+                    continue
+                connection.putheader(key, value)
+            connection.putheader("Host", parts.netloc)
+            if body is not None:
+                connection.putheader("Content-Length", str(len(body)))
+            connection.endheaders(body)
+            response = connection.getresponse()
+            payload = response.read()
+            self.send_response(response.status, response.reason)
+            for key, value in response.getheaders():
+                if key.lower() in ("transfer-encoding", "connection", "content-length"):
+                    continue
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        except OSError as exc:
+            self._deny(parts.hostname, "upstream failed: %s" % exc)
+        finally:
+            connection.close()
 
     def log_message(self, format, *args):
         sys.stderr.write("egress %s %s\n" % (self.address_string(), format % args))

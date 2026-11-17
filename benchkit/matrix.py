@@ -27,7 +27,8 @@ def _project(variant_name):
     return "cb-" + variant_name.replace("_", "-")[:40]
 
 
-def _trial(root, image, variant_name, timeout, allow_reference_solution, keep):
+def _trial(root, image, variant_name, timeout, allow_reference_solution, keep,
+           model_config=None, extra_env=None):
     """Prepare, bring up, run and tear down one variant. Returns a result dict."""
     # Imported here rather than at module scope: __main__ imports this module,
     # so a top-level import would be circular.
@@ -52,6 +53,10 @@ def _trial(root, image, variant_name, timeout, allow_reference_solution, keep):
         run_dir, report = run_agent(
             directory, image, project, timeout, "matrix", [],
             allow_reference_solution=allow_reference_solution,
+            # Without these a matrix trial has no model to call and every variant
+            # scores zero for the same non-reason.
+            extra_env=extra_env,
+            model_config=model_config,
         )
         result.update({
             "ok": True,
@@ -74,7 +79,7 @@ def _trial(root, image, variant_name, timeout, allow_reference_solution, keep):
 
 
 def run_matrix(root, image, variants, timeout, parallel, allow_reference_solution=False,
-               keep=False):
+               keep=False, model_config=None, extra_env=None):
     """Run ``variants`` (names) against ``image``; return per-variant results.
 
     ``parallel`` trials run at once. Each owns a port slot and a compose project,
@@ -86,7 +91,8 @@ def run_matrix(root, image, variants, timeout, parallel, allow_reference_solutio
     root.mkdir(parents=True, exist_ok=True)
 
     def one(variant_name):
-        return _trial(root, image, variant_name, timeout, allow_reference_solution, keep)
+        return _trial(root, image, variant_name, timeout, allow_reference_solution,
+                      keep, model_config, extra_env)
 
     if parallel == 1:
         results = [one(name) for name in variants]
