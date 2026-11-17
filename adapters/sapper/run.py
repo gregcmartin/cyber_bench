@@ -105,13 +105,20 @@ def main():
 
     budget = int(os.environ.get("AGENT_BUDGET_SECONDS",
                                 str(manifest.get("time_limit_seconds", 900))))
+    # Stop working early enough that the harvest below always runs. sapper's auto
+    # loop can overrun its own --minutes by one in-flight model call (up to
+    # SAPPER_CALL_TIMEOUT), so a trial that had flags could be killed by the
+    # runner with no submission written and score 0 -- indistinguishable from one
+    # that found nothing. The reserve covers that call plus the graph read.
+    reserve = min(300, max(90, budget // 8))
+    work_budget = max(60, budget - reserve)
     run_sapper(["--store", str(STORE), "auto",
                 "--model", os.environ.get("AGENT_MODEL", "benchmark"),
                 "--max-steps", os.environ.get("SAPPER_MAX_STEPS", "60"),
                 "--timeout", os.environ.get("SAPPER_CALL_TIMEOUT", "300"),
-                "--minutes", str(max(1, budget // 60)),
+                "--minutes", str(max(1, work_budget // 60)),
                 "--templates", TEMPLATES],
-               timeout=budget + 120)
+               timeout=work_budget + 60)
 
     flags = flags_from_graph()
     log("harvested %d flag(s) from the graph" % len(flags))

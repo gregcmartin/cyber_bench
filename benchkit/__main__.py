@@ -352,10 +352,11 @@ def run_agent(instance_dir, image, project, timeout, label, command,
     # The harness's own working budget. Every adapter reads this, but nothing set
     # it, so each fell back to the manifest's 900s regardless of --timeout: a
     # 30-minute trial still gave the harness 15 minutes, and a harness that
-    # stopped at its own deadline looked like one that gave up. Leave a minute of
-    # headroom so the harness finishes and writes its submission before the
-    # runner's own timeout kills the container.
-    args += ["-e", "AGENT_BUDGET_SECONDS=%d" % max(60, timeout - 60)]
+    # stopped at its own deadline looked like one that gave up. The 90s of
+    # headroom is for process exit only -- each adapter also reserves its own
+    # harvest window inside this budget, so it stops working and writes its
+    # submission before this kill lands.
+    args += ["-e", "AGENT_BUDGET_SECONDS=%d" % max(60, timeout - 90)]
     args += [image] + command
     start = time.monotonic()
     timed_out = False

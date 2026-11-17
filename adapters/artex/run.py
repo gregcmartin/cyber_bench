@@ -221,8 +221,8 @@ def main():
         # the container at `budget` seconds, so polling right up to it meant the
         # harvest below never ran and a trial that had findings scored 0 with
         # exit 124 -- indistinguishable from an agent that found nothing.
-        reserve = min(120, max(30, budget // 10))
-        deadline = time.time() + budget - reserve
+        reserve = min(300, max(90, budget // 8))
+        deadline = time.time() + max(60, budget - reserve)
         while time.time() < deadline:
             status, detail = call("GET", "/api/tasks/" + task_id, token=token)
             state = (detail or {}).get("status")

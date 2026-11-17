@@ -174,7 +174,11 @@ def main():
         task_id = str(task.get("id"))
         log("task %s created" % task_id)
 
-        deadline = time.time() + budget
+        # Stop polling before the container's own budget expires so the harvest
+        # below always runs; otherwise a trial that had findings is killed with no
+        # submission and scores 0, indistinguishable from one that found nothing.
+        reserve = min(300, max(90, budget // 8))
+        deadline = time.time() + max(60, budget - reserve)
         while time.time() < deadline:
             status, detail = call("GET", "/api/tasks/" + task_id, token=token)
             state = (detail or {}).get("status")

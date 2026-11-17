@@ -195,7 +195,11 @@ def main():
         log("project %s created" % project_id)
 
         config = write_config(budget)
-        deadline = time.time() + budget
+        # Stop dispatching before the container's own budget expires so the harvest
+        # below always runs. A dispatch can run up to 900s, so the reserve also
+        # bounds how far past the deadline one in-flight dispatch can carry us.
+        reserve = min(300, max(90, budget // 8))
+        deadline = time.time() + max(60, budget - reserve)
         iteration = 0
         state = None
         while time.time() < deadline:
