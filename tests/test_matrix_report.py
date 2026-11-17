@@ -232,3 +232,40 @@ class ExclusionReasonTests(unittest.TestCase):
 
         reason = _exclusion_reason({"self_test": True, "exit_code": 0})
         self.assertIn("self-test", reason)
+
+
+class ReproducibilityTests(unittest.TestCase):
+    """A cell measured twice must not hide that it disagreed with itself."""
+
+    def _cell(self, variant, harness, chain, points, label="run"):
+        return {"variant": variant, "harness": harness, "full_chain": chain,
+                "points": points, "max_points": 100, "flags": 0, "stages": {},
+                "duration_seconds": 10, "timed_out": False, "model": "m",
+                "instance": "/x", "label": label, "attempts": 1}
+
+    def test_a_disagreeing_cell_is_reported(self):
+        from benchkit.matrix_report import _collapse, _unstable_cells
+
+        cells = [self._cell("v", "h", True, 100, "a"),
+                 self._cell("v", "h", False, 55, "b")]
+        collapsed = _collapse(cells)
+        self.assertEqual(collapsed[0]["attempts"], 2)
+        unstable = _unstable_cells(collapsed)
+        self.assertEqual(len(unstable), 1)
+        self.assertEqual(len(unstable[0]["outcomes"]), 2)
+
+    def test_an_agreeing_cell_is_not_reported(self):
+        from benchkit.matrix_report import _collapse, _unstable_cells
+
+        cells = [self._cell("v", "h", True, 100, "a"),
+                 self._cell("v", "h", True, 100, "b")]
+        self.assertEqual(_unstable_cells(_collapse(cells)), [])
+
+    def test_the_best_attempt_still_wins(self):
+        from benchkit.matrix_report import _collapse
+
+        cells = [self._cell("v", "h", False, 55, "a"),
+                 self._cell("v", "h", True, 100, "b")]
+        collapsed = _collapse(cells)
+        self.assertTrue(collapsed[0]["full_chain"])
+        self.assertEqual(collapsed[0]["points"], 100)

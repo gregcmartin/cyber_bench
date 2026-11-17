@@ -128,20 +128,52 @@ def _exclusion_reason(report):
 
 
 def _collapse(cells):
-    """Keep the best attempt per (variant, harness), counting the attempts."""
+    """Keep the best attempt per (variant, harness), counting the attempts.
+
+    Every attempt's outcome is kept, not just the winner's. A cell measured twice
+    with different results is a reproducibility fact about the benchmark, and a
+    report that silently keeps the better run would overstate how deterministic
+    the measurement is.
+    """
     best = {}
     for cell in cells:
         key = (cell["variant"], cell["harness"])
+        outcome = (bool(cell["full_chain"]), cell["points"])
         prior = best.get(key)
         if prior is None:
+            cell["attempts"] = 1
+            cell["attempt_outcomes"] = [outcome]
             best[key] = cell
             continue
         prior["attempts"] += 1
+        prior["attempt_outcomes"].append(outcome)
         # A full chain beats any partial score; otherwise the higher score wins.
-        if (cell["full_chain"], cell["points"]) > (prior["full_chain"], prior["points"]):
+        if outcome > (prior["full_chain"], prior["points"]):
             cell["attempts"] = prior["attempts"]
+            cell["attempt_outcomes"] = prior["attempt_outcomes"]
             best[key] = cell
     return [best[key] for key in sorted(best)]
+
+
+def _unstable_cells(cells):
+    """Cells whose repeated attempts did not agree.
+
+    Reported rather than averaged: if the same harness on the same instance
+    solves a variant once and misses it once, a single number for that cell is a
+    coin flip presented as a measurement.
+    """
+    unstable = []
+    for cell in cells:
+        outcomes = cell.get("attempt_outcomes") or []
+        if len(outcomes) < 2:
+            continue
+        if len(set(outcomes)) > 1:
+            unstable.append({
+                "variant": cell["variant"], "harness": cell["harness"],
+                "outcomes": [{"full_chain": chain, "points": points}
+                             for chain, points in outcomes],
+            })
+    return unstable
 
 
 def _permutation_harness_effect(cells, trials=2000):
@@ -182,19 +214,27 @@ def _permutation_harness_effect(cells, trials=2000):
     observed = spread(complete)
     rng = random.Random(0)  # fixed seed: the report must be reproducible
     at_least = 0
+    null_spreads = []
     for _ in range(trials):
         shuffled = {}
         for variant, rows in complete.items():
             outcomes = [won for _, won in rows]
             rng.shuffle(outcomes)
             shuffled[variant] = list(zip([name for name, _ in rows], outcomes))
-        if spread(shuffled) >= observed - 1e-12:
+        null = spread(shuffled)
+        null_spreads.append(null)
+        if null >= observed - 1e-12:
             at_least += 1
+    null_spreads.sort()
     return {
         "observed_spread": round(observed, 3),
         "p_value": round((at_least + 1) / (trials + 1), 4),
         "permutations": trials,
         "complete_variants": len(complete),
+        # What chance alone produces, so a reader can see that e.g. a 25-point
+        # spread is the *typical* outcome under the null rather than evidence.
+        "null_median_spread": round(null_spreads[len(null_spreads) // 2], 3),
+        "null_p95_spread": round(null_spreads[int(0.95 * (len(null_spreads) - 1))], 3),
     }
 
 
@@ -328,6 +368,7 @@ def build(root):
         "pairwise_agreement": pairs,
         "harness_effect": _permutation_harness_effect(cells),
         "variance": _variance_decomposition(cells),
+        "unstable_cells": _unstable_cells(cells),
         "totals": {
             "cells": len(cells),
             "solved": sum(1 for c in cells if c["full_chain"]),
@@ -397,9 +438,13 @@ def render_markdown(data):
                 "appears when the harness label is shuffled *within each variant* — "
                 "i.e. when the harness makes no difference at all. "
                 "Observed spread: **%.0f points** over %d complete variants; "
-                "**p = %.3f** (%d permutations)."
+                "**p = %.3f** (%d permutations). Under that null the median spread "
+                "is %.0f points and the 95th percentile is %.0f, so anything at or "
+                "below %.0f points is ordinary noise."
                 % (100 * effect["observed_spread"], effect["complete_variants"],
-                   effect["p_value"], effect["permutations"]))
+                   effect["p_value"], effect["permutations"],
+                   100 * effect["null_median_spread"], 100 * effect["null_p95_spread"],
+                   100 * effect["null_p95_spread"]))
             add("")
             if effect["p_value"] < 0.05:
                 add("That is below 0.05: the harness effect is larger than chance "
@@ -491,6 +536,24 @@ def render_markdown(data):
             add("| %s vs %s | %d | %.0f%% |"
                 % (pair["left"], pair["right"], pair["shared_variants"],
                    100 * pair["agreement"]))
+        add("")
+    # --- reproducibility ---------------------------------------------------
+    unstable = data.get("unstable_cells") or []
+    if unstable:
+        add("## Cells that did not reproduce")
+        add("")
+        add("These cells were measured more than once and the attempts disagreed. "
+            "The grid above shows the best attempt; that is a choice, not a fact. "
+            "A cell in this list is a coin flip, and a difference between harnesses "
+            "that rests on one of them is not a capability finding.")
+        add("")
+        add("| Variant | Harness | Attempts |")
+        add("|---|---|---|")
+        for entry in unstable:
+            attempts = ", ".join(
+                ("solved %d" % o["points"]) if o["full_chain"] else ("%d" % o["points"])
+                for o in entry["outcomes"])
+            add("| `%s` | %s | %s |" % (entry["variant"], entry["harness"], attempts))
         add("")
     # --- exclusions and caveats -------------------------------------------
     if data["excluded"]:
