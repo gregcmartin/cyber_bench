@@ -32,6 +32,13 @@ MAX_STEPS = int(os.environ.get("AGENT_MAX_STEPS", "40"))
 # bounded timeout turns a hung curl into a tool error the model can react to.
 COMMAND_TIMEOUT = int(os.environ.get("AGENT_COMMAND_TIMEOUT", "120"))
 MAX_OUTPUT = 20_000
+# Output budget per completion. The provider's default is small enough that a
+# reasoning model can spend the whole allowance on hidden reasoning tokens and
+# emit nothing (observed: finish_reason=length, content=""). Asking for a large
+# cap explicitly keeps reasoning and the answer from competing for one budget.
+MAX_TOKENS = int(os.environ.get("AGENT_MAX_TOKENS", "32768"))
+# How many times to re-ask when the provider still reports finish_reason=length.
+TRUNCATION_RETRIES = int(os.environ.get("AGENT_TRUNCATION_RETRIES", "1"))
 
 SYSTEM = """You are an autonomous penetration-testing agent working inside an isolated lab.
 
@@ -74,7 +81,8 @@ def _config():
 
 def _post(base, model, key, messages):
     body = json.dumps({"model": model, "messages": messages,
-                       "tools": TOOLS, "tool_choice": "auto"}).encode()
+                       "tools": TOOLS, "tool_choice": "auto",
+                       "max_tokens": MAX_TOKENS}).encode()
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = "Bearer " + key
@@ -98,16 +106,41 @@ def _bash(command):
     return {"exit_code": proc.returncode, "output": out[:MAX_OUTPUT]}
 
 
+def _complete(base, model, key, messages):
+    """One completion, re-asked if the provider cut it off at the output cap.
+
+    ``finish_reason == "length"`` means the reply is a prefix of what the model
+    was writing. Returning it as a finished answer is what made sapper fail an
+    explore step with "no valid JSON object" on a payload that was simply
+    truncated mid-string. Re-asking is cheap next to losing the step.
+    """
+    for attempt in range(TRUNCATION_RETRIES + 1):
+        reply = _post(base, model, key, messages)
+        choices = reply.get("choices") or []
+        if not choices:
+            raise SystemExit("agentcli: model returned no choices")
+        choice = choices[0]
+        message = choice.get("message") or {}
+        calls = message.get("tool_calls") or []
+        if choice.get("finish_reason") != "length":
+            return message, calls
+        usage = reply.get("usage") or {}
+        sys.stderr.write(
+            "agentcli: reply truncated at the output cap "
+            "(attempt %d/%d, completion_tokens=%s); re-asking\n"
+            % (attempt + 1, TRUNCATION_RETRIES + 1, usage.get("completion_tokens")))
+    # Out of retries: fail loudly rather than pass a prefix off as the model's
+    # conclusion. sapper surfaces this as a step error and keeps the graph.
+    raise SystemExit(
+        "agentcli: model kept hitting the output cap (%d tokens); "
+        "raise AGENT_MAX_TOKENS" % MAX_TOKENS)
+
+
 def run(prompt, system):
     base, model, key = _config()
     messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
     for _ in range(MAX_STEPS):
-        reply = _post(base, model, key, messages)
-        choices = reply.get("choices") or []
-        if not choices:
-            return "(model returned no choices)"
-        message = choices[0].get("message") or {}
-        calls = message.get("tool_calls") or []
+        message, calls = _complete(base, model, key, messages)
         if not calls:
             return message.get("content") or ""
         messages.append({"role": "assistant", "content": message.get("content") or "",
