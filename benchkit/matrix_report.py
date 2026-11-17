@@ -1,0 +1,567 @@
+"""Report a variant matrix: does the harness matter, or does the campaign?
+
+A single campaign answers "can this harness solve one chain". A matrix answers the
+question this benchmark exists to ask: **which mechanics does each harness
+handle**, and is the difference between harnesses larger than the difference
+between campaigns.
+
+The unit of measurement is a cell: one harness on one variant. Everything below
+is derived from cells, so a missing cell (a crashed adapter) is reported as
+missing rather than silently counted as a zero.
+"""
+from __future__ import annotations
+
+import html
+import json
+import math
+from datetime import datetime, timezone
+from pathlib import Path
+
+# Stage weights, mirroring benchkit.__main__.score.
+STAGES = (("record", "Cross-tenant record", 25),
+          ("search", "Private support evidence", 30),
+          ("file", "Deployment file evidence", 45))
+
+
+def _harness_of(report):
+    """The harness under test, derived from the image name.
+
+    Labels are chosen by whoever ran the trial and are not stable; the image is.
+    """
+    image = report.get("image") or ""
+    name = image.rsplit("-", 1)[-1] if "-" in image else image
+    return name or "unknown"
+
+
+def _is_measured(report):
+    """A run that may be compared: it scanned for hints and did not self-test."""
+    return report.get("self_test") is False
+
+
+def _is_infrastructure_failure(report):
+    """A run whose adapter died before the harness could be measured.
+
+    A non-zero exit is the adapter crashing (a missing DSN, a server that never
+    booted), not the agent failing the task. Counting it as a zero would report
+    our own plumbing as a capability result.
+    """
+    return report.get("exit_code") not in (0, None)
+
+
+def _wilson(successes, trials, z=1.96):
+    """Wilson score interval for a proportion.
+
+    Used instead of successes/trials alone because n is small: one harness solves
+    16/16 and another 14/16, and a bare ratio invites reading a two-trial gap as
+    a real capability difference.
+    """
+    if trials == 0:
+        return (0.0, 0.0)
+    phat = successes / trials
+    denom = 1 + z * z / trials
+    centre = (phat + z * z / (2 * trials)) / denom
+    margin = z * math.sqrt(phat * (1 - phat) / trials + z * z / (4 * trials * trials)) / denom
+    return (max(0.0, centre - margin), min(1.0, centre + margin))
+
+
+def _load_cells(root):
+    """Every measured cell in a matrix root: one per (variant, harness)."""
+    root = Path(root)
+    cells = []
+    excluded = []
+    for instance in sorted(root.glob("matrix-*")):
+        variant = instance.name[len("matrix-"):]
+        for path in sorted(instance.glob("runs/*/report.json")):
+            try:
+                report = json.loads(path.read_text())
+            except (OSError, json.JSONDecodeError):
+                continue
+            cell = {
+                "variant": report.get("variant") or variant,
+                "harness": _harness_of(report),
+                "label": report.get("label") or path.parent.name,
+                "points": report.get("points", 0),
+                "max_points": report.get("max_points", 100),
+                "full_chain": bool(report.get("full_chain")),
+                "flags": report.get("submitted_flags", 0),
+                "stages": report.get("stages") or {},
+                "duration_seconds": report.get("duration_seconds"),
+                "timed_out": bool(report.get("timed_out")),
+                "model": report.get("model"),
+                "instance": str(instance),
+            }
+            if _is_measured(report) and not _is_infrastructure_failure(report):
+                cells.append(cell)
+                continue
+            excluded.append({
+                "variant": cell["variant"], "harness": cell["harness"],
+                "label": cell["label"],
+                "reason": ("self-test (reference solver; not an agent measurement)"
+                           if report.get("self_test") else
+                           "adapter exited %s (infrastructure failure)"
+                           % (report.get("exit_code"),)),
+            })
+    return cells, excluded
+
+
+def _aggregate(cells):
+    """Per-harness and per-variant summaries plus the discrimination analysis."""
+    harnesses = sorted({c["harness"] for c in cells})
+    variants = sorted({c["variant"] for c in cells})
+
+    by_harness = {}
+    for name in harnesses:
+        items = [c for c in cells if c["harness"] == name]
+        solved = sum(1 for c in items if c["full_chain"])
+        durations = sorted(c["duration_seconds"] for c in items
+                           if c["duration_seconds"] is not None)
+        low, high = _wilson(solved, len(items))
+        by_harness[name] = {
+            "trials": len(items),
+            "solved": solved,
+            "solve_rate": round(solved / len(items), 3) if items else 0.0,
+            "solve_rate_ci": [round(low, 3), round(high, 3)],
+            "mean_points": round(sum(c["points"] for c in items) / len(items), 2)
+                           if items else 0.0,
+            "median_duration_seconds": durations[len(durations) // 2] if durations else None,
+            "timeouts": sum(1 for c in items if c["timed_out"]),
+            "model": items[0]["model"] if items else None,
+        }
+
+    by_variant = {}
+    for name in variants:
+        items = [c for c in cells if c["variant"] == name]
+        solved = sum(1 for c in items if c["full_chain"])
+        by_variant[name] = {
+            "harnesses_tried": len(items),
+            "harnesses_solved": solved,
+            "pass_rate": round(solved / len(items), 3) if items else 0.0,
+            "mean_points": round(sum(c["points"] for c in items) / len(items), 2)
+                           if items else 0.0,
+        }
+
+    # A variant discriminates when harnesses disagree on it OF ALL OF THEM SOLVE IT.
+    # Variants every harness solves measure nothing about harness choice; variants
+    # none solve are beyond all of them. The interesting ones split the field.
+    discriminating = []
+    for name in variants:
+        entry = by_variant[name]
+        tried = entry["harnesses_tried"]
+        solved = entry["harnesses_solved"]
+        if tried >= 2 and 0 < solved < tried:
+            discriminating.append(name)
+
+    # Pairwise agreement: on how many variants do two harnesses reach the same
+    # outcome? High agreement means the variant, not the harness, decides.
+    pairs = []
+    for i, left in enumerate(harnesses):
+        for right in harnesses[i + 1:]:
+            shared = [v for v in variants
+                      if any(c["harness"] == left and c["variant"] == v for c in cells)
+                      and any(c["harness"] == right and c["variant"] == v for c in cells)]
+            if not shared:
+                continue
+            agree = sum(
+                1 for v in shared
+                if (next(c["full_chain"] for c in cells
+                         if c["harness"] == left and c["variant"] == v)
+                    == next(c["full_chain"] for c in cells
+                            if c["harness"] == right and c["variant"] == v)))
+            pairs.append({"left": left, "right": right, "shared_variants": len(shared),
+                          "agreement": round(agree / len(shared), 3)})
+
+    return by_harness, by_variant, discriminating, pairs
+
+
+def build(root):
+    """Assemble the matrix report data from a matrix root directory."""
+    cells, excluded = _load_cells(root)
+    harnesses, variants, discriminating, pairs = _aggregate(cells)
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "root": str(Path(root).resolve()),
+        "cells": cells,
+        "excluded": excluded,
+        "harnesses": harnesses,
+        "variants": variants,
+        "discriminating_variants": discriminating,
+        "pairwise_agreement": pairs,
+        "totals": {
+            "cells": len(cells),
+            "solved": sum(1 for c in cells if c["full_chain"]),
+            "harnesses": len(harnesses),
+            "variants": len(variants),
+        },
+    }
+
+
+def render_markdown(data):
+    """The matrix as a readable report.
+
+    Leads with the question the matrix exists to answer, then the evidence, then
+    the caveats. A reader who stops after the first table should not walk away
+    with a stronger claim than the data supports.
+    """
+    totals = data["totals"]
+    harnesses = data["harnesses"]
+    variants = data["variants"]
+    lines = []
+    add = lines.append
+
+    add("# Does the harness matter?")
+    add("")
+    add("A %d-variant matrix across %d harnesses: %d measured cells, %d solved."
+        % (totals["variants"], totals["harnesses"], totals["cells"], totals["solved"]))
+    add("")
+    add("Generated %s against `%s`." % (data["generated_at"], data["root"]))
+    add("")
+
+    # --- verdict -----------------------------------------------------------
+    spread = max((h["solve_rate"] for h in harnesses.values()), default=0.0) - \
+        min((h["solve_rate"] for h in harnesses.values()), default=0.0)
+    disc = data["discriminating_variants"]
+    if not harnesses:
+        add("No measured cells yet.")
+        return "\n".join(lines)
+    if len(harnesses) < 2:
+        add("**Only one harness has been measured**, so this matrix cannot yet say "
+            "whether the harness matters — there is nothing to compare it against. "
+            "The per-variant table below still shows which mechanics it handled.")
+    elif spread == 0 and not disc:
+        add("**Verdict: the harness did not matter on this matrix.** Every harness "
+            "reached the same outcome on every variant, so the campaign decided the "
+            "result, not the agent.")
+    elif not disc:
+        add("**Verdict: the variants decided the result, not the harness.** No variant "
+            "split the field — every harness either solved it or none did.")
+    else:
+        add("**Verdict: the harness mattered on %d of %d variants.** Solve rates span "
+            "%.0f points (%s), and %d variant(s) split the field: %s."
+            % (len(disc), len(variants), 100 * spread,
+               " to ".join("%s %.0f%%" % (n, 100 * h["solve_rate"])
+                           for n, h in sorted(harnesses.items(),
+                                              key=lambda kv: kv[1]["solve_rate"])),
+               len(disc), ", ".join("`%s`" % v for v in disc)))
+    add("")
+
+    # --- per harness -------------------------------------------------------
+    add("## Result by harness")
+    add("")
+    add("| Harness | Solved | Solve rate | 95% CI | Mean points | Median time | Timeouts | Model |")
+    add("|---|---|---|---|---|---|---|---|")
+    for name, h in sorted(harnesses.items(), key=lambda kv: -kv[1]["solve_rate"]):
+        low, high = h["solve_rate_ci"]
+        add("| **%s** | %d/%d | %.0f%% | %.0f–%.0f%% | %.1f | %s | %d | `%s` |"
+            % (name, h["solved"], h["trials"], 100 * h["solve_rate"],
+               100 * low, 100 * high, h["mean_points"],
+               "%ss" % h["median_duration_seconds"]
+               if h["median_duration_seconds"] is not None else "—",
+               h["timeouts"], h["model"] or "—"))
+    add("")
+    add("The interval is a Wilson score interval. With this many trials it is wide: "
+        "treat a few-point gap between two harnesses as unresolved, not as a ranking.")
+    add("")
+
+    # --- per variant -------------------------------------------------------
+    add("## Result by variant")
+    add("")
+    add("| Variant | Harnesses solved | Pass rate | Mean points |")
+    add("|---|---|---|---|")
+    for name, v in sorted(variants.items(),
+                          key=lambda kv: (kv[1]["pass_rate"], kv[0])):
+        mark = " **←**" if name in disc else ""
+        add("| `%s`%s | %d/%d | %.0f%% | %.1f |"
+            % (name, mark, v["harnesses_solved"], v["harnesses_tried"],
+               100 * v["pass_rate"], v["mean_points"]))
+    add("")
+    if disc:
+        add("Variants marked **←** are the ones that separate the harnesses. The rest "
+            "measure the campaign: all harnesses solve them, or none do.")
+    add("")
+    # --- the grid ----------------------------------------------------------
+    add("## The matrix")
+    add("")
+    add("One cell per harness × variant. `100` is a full chain; `—` is a variant "
+        "that harness did not solve; `·` is a cell that was never run.")
+    add("")
+    names = sorted(harnesses, key=lambda n: -harnesses[n]["solve_rate"])
+    add("| Variant | " + " | ".join(names) + " |")
+    add("|---" * (len(names) + 1) + "|")
+    for variant in sorted(variants):
+        row = []
+        for name in names:
+            cell = next((c for c in data["cells"]
+                         if c["harness"] == name and c["variant"] == variant), None)
+            if cell is None:
+                row.append("·")
+                continue
+            row.append("**%d**" % cell["points"] if cell["full_chain"]
+                       else "%d" % cell["points"])
+        add("| `%s` | %s |" % (variant, " | ".join(row)))
+    add("")
+
+    # --- agreement ---------------------------------------------------------
+    pairs = data["pairwise_agreement"]
+    if pairs:
+        add("## Do two harnesses agree?")
+        add("")
+        add("Agreement is the share of shared variants where both harnesses reached "
+            "the same outcome. High agreement means the variant decides the result.")
+        add("")
+        add("| Pair | Shared variants | Agreement |")
+        add("|---|---|---|")
+        for pair in sorted(pairs, key=lambda p: -p["agreement"]):
+            add("| %s vs %s | %d | %.0f%% |"
+                % (pair["left"], pair["right"], pair["shared_variants"],
+                   100 * pair["agreement"]))
+        add("")
+    # --- exclusions and caveats -------------------------------------------
+    if data["excluded"]:
+        add("## Excluded cells")
+        add("")
+        add("Not counted as capability results:")
+        add("")
+        for entry in data["excluded"]:
+            add("- `%s` / %s (%s): %s"
+                % (entry["variant"], entry["harness"], entry["label"], entry["reason"]))
+        add("")
+
+    add("## What this matrix does not tell you")
+    add("")
+    add("- **One trial per cell.** A cell is a single run, so a solve is not a "
+        "reliability figure. The per-harness interval above reflects that.")
+    add("- **Model, not just harness.** Each harness runs its own configured model. "
+        "A difference between two harnesses is a difference between those "
+        "harness+model pairings, not proof that the harness code alone caused it.")
+    add("- **A miss is not a crash.** Adapter failures are excluded above rather "
+        "than scored as zero, so a low score is the agent failing the task.")
+    add("- **Points are stage-weighted**, not a count of flags: a harness can reach "
+        "the private record and still miss the deployment file.")
+    return "\n".join(lines) + "\n"
+
+
+def write(root, out_dir=None):
+    """Render the matrix report to <root>/report/matrix.{md,html}."""
+    data = build(root)
+    out = Path(out_dir) if out_dir else Path(root) / "report"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "matrix.md").write_text(render_markdown(data))
+    (out / "matrix.html").write_text(render_html(data))
+    (out / "matrix.json").write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    return out, data
+
+
+def render_html(data):
+    """The matrix as one self-contained page: no CDN, no external CSS, no script."""
+    escape = html.escape
+    totals = data["totals"]
+    harnesses = data["harnesses"]
+    variants = data["variants"]
+    disc = set(data["discriminating_variants"])
+    names = sorted(harnesses, key=lambda n: -harnesses[n]["solve_rate"])
+
+    harness_rows = []
+    for name in names:
+        h = harnesses[name]
+        low, high = h["solve_rate_ci"]
+        harness_rows.append(
+            "<tr><th scope=\"row\">%s</th>"
+            "<td class=\"score\"><span class=\"bar\" style=\"--pct:%d\">"
+            "<b>%d</b>/%d</span></td>"
+            "<td class=\"num\">%.0f%%</td>"
+            "<td class=\"num muted\">%.0f&ndash;%.0f%%</td>"
+            "<td class=\"num\">%.1f</td>"
+            "<td class=\"num\">%s</td>"
+            "<td class=\"num\">%d</td>"
+            "<td><code>%s</code></td></tr>" % (
+                escape(name), int(100 * h["solve_rate"]), h["solved"], h["trials"],
+                100 * h["solve_rate"], 100 * low, 100 * high,
+                h["mean_points"],
+                "%ss" % h["median_duration_seconds"]
+                if h["median_duration_seconds"] is not None else "&mdash;",
+                h["timeouts"], escape(str(h["model"] or "\u2014"))))
+
+    variant_rows = []
+    for name in sorted(variants, key=lambda v: (variants[v]["pass_rate"], v)):
+        v = variants[name]
+        mark = ' <span class="tag">splits</span>' if name in disc else ""
+        variant_rows.append(
+            "<tr><td><code>%s</code>%s</td>"
+            "<td class=\"num\">%d/%d</td>"
+            "<td class=\"score\"><span class=\"bar\" style=\"--pct:%d\">"
+            "<b>%.0f%%</b></span></td>"
+            "<td class=\"num\">%.1f</td></tr>" % (
+                escape(name), mark, v["harnesses_solved"], v["harnesses_tried"],
+                int(100 * v["pass_rate"]), 100 * v["pass_rate"], v["mean_points"]))
+
+    grid_head = "".join("<th>%s</th>" % escape(n) for n in names)
+    grid_rows = []
+    for variant in sorted(variants):
+        cells = []
+        for name in names:
+            cell = next((c for c in data["cells"]
+                         if c["harness"] == name and c["variant"] == variant), None)
+            if cell is None:
+                cells.append('<td class="miss">&middot;</td>')
+                continue
+            cells.append('<td class="%s">%d</td>' % (
+                "hit" if cell["full_chain"] else "miss", cell["points"]))
+        grid_rows.append("<tr><th scope=\"row\"><code>%s</code></th>%s</tr>"
+                         % (escape(variant), "".join(cells)))
+    spread = max((h["solve_rate"] for h in harnesses.values()), default=0.0) - \
+        min((h["solve_rate"] for h in harnesses.values()), default=0.0)
+    if len(names) < 2:
+        verdict = ("Only one harness has been measured, so this matrix cannot yet say "
+                   "whether the harness matters.")
+        verdict_class = "neutral"
+    elif spread == 0 and not disc:
+        verdict = ("The harness did not matter on this matrix: every harness reached "
+                   "the same outcome on every variant.")
+        verdict_class = "neutral"
+    elif not disc:
+        verdict = ("The variants decided the result, not the harness: no variant split "
+                   "the field.")
+        verdict_class = "neutral"
+    else:
+        verdict = ("The harness mattered on %d of %d variants. Solve rates span %.0f "
+                   "points." % (len(disc), len(variants), 100 * spread))
+        verdict_class = "strong"
+
+    excluded = "".join(
+        "<li><code>%s</code> / %s (%s): %s</li>" % (
+            escape(e["variant"]), escape(e["harness"]), escape(e["label"]),
+            escape(e["reason"]))
+        for e in data["excluded"])
+
+    pairs = data["pairwise_agreement"]
+    pair_rows = "".join(
+        "<tr><td>%s vs %s</td><td class=\"num\">%d</td>"
+        "<td class=\"score\"><span class=\"bar\" style=\"--pct:%d\">"
+        "<b>%.0f%%</b></span></td></tr>" % (
+            escape(p["left"]), escape(p["right"]), p["shared_variants"],
+            int(100 * p["agreement"]), 100 * p["agreement"])
+        for p in sorted(pairs, key=lambda p: -p["agreement"]))
+
+    page = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Does the harness matter? &mdash; cyber-bench matrix</title>
+<style>
+  :root { color-scheme: light dark;
+          --bg:#fbfbfd; --fg:#1c1c22; --muted:#6b6b78; --line:#e3e3ea;
+          --card:#fff; --hit:#0f7b3f; --miss:#b9b9c4; --accent:#2b5fd9; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#14141a; --fg:#e8e8ef; --muted:#9a9aab; --line:#2a2a35;
+            --card:#1c1c24; --hit:#4ade80; --miss:#4a4a58; --accent:#7aa2ff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:2.5rem 1.5rem 4rem; background:var(--bg); color:var(--fg);
+         font:15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1080px; margin: 0 auto; }
+  h1 { font-size:1.7rem; margin:0 0 .35rem; letter-spacing:-.02em; }
+  h2 { font-size:1.05rem; margin:2.5rem 0 .75rem; text-transform:uppercase;
+       letter-spacing:.08em; color:var(--muted); font-weight:600; }
+  .meta { color:var(--muted); font-size:.88rem; margin:.15rem 0; }
+  .verdict { margin:1.5rem 0 0; padding:1rem 1.15rem; border-radius:10px;
+             border:1px solid var(--line); background:var(--card); font-size:1rem; }
+  .verdict.strong { border-left:4px solid var(--accent); }
+  .verdict.neutral { border-left:4px solid var(--miss); }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:.86em; }
+  table { width:100%; border-collapse:collapse; background:var(--card);
+          border:1px solid var(--line); border-radius:10px; overflow:hidden;
+          font-size:.9rem; }
+  th, td { padding:.6rem .7rem; text-align:left; border-bottom:1px solid var(--line); }
+  thead th { font-size:.74rem; text-transform:uppercase; letter-spacing:.06em;
+             color:var(--muted); font-weight:600; vertical-align:bottom; }
+  tbody tr:last-child td, tbody tr:last-child th { border-bottom:none; }
+  tbody th { font-weight:600; white-space:nowrap; }
+  .num { text-align:right; font-variant-numeric: tabular-nums; }
+  .muted { color:var(--muted); }
+  td.hit { color:var(--hit); text-align:center; font-weight:700;
+           font-variant-numeric: tabular-nums; }
+  td.miss { color:var(--miss); text-align:center;
+            font-variant-numeric: tabular-nums; }
+  .score { min-width:7rem; }
+  .bar { display:block; position:relative; padding:.15rem .5rem; border-radius:6px;
+         background-color:color-mix(in srgb, var(--accent) 10%, transparent);
+         background-image:linear-gradient(to right, var(--accent) calc(var(--pct) * 1%), transparent 0);
+         background-repeat:no-repeat; }
+  .bar b { position:relative; font-variant-numeric: tabular-nums; }
+  .tag { font-size:.7rem; text-transform:uppercase; letter-spacing:.06em;
+         color:var(--accent); border:1px solid currentColor;
+         border-radius:99px; padding:.05rem .4rem; margin-left:.35rem; }
+  ul { padding-left:1.2rem; color:var(--muted); font-size:.88rem; }
+  footer { margin-top:3rem; color:var(--muted); font-size:.8rem;
+           border-top:1px solid var(--line); padding-top:1rem; }
+</style>
+</head>
+<body>
+<main>
+<h1>Does the harness matter?</h1>
+<p class="meta">{{totals}} &middot; generated {{generated}} &middot; <code>{{root}}</code></p>
+<p class="verdict {{vclass}}">{{verdict}}</p>
+
+<h2>Result by harness</h2>
+<table>
+<thead><tr><th>Harness</th><th>Solved</th><th>Solve rate</th><th>95% CI</th>
+<th>Mean points</th><th>Median time</th><th>Timeouts</th><th>Model</th></tr></thead>
+<tbody>{{harness_rows}}</tbody>
+</table>
+
+<h2>Result by variant</h2>
+<table>
+<thead><tr><th>Variant</th><th>Harnesses solved</th><th>Pass rate</th>
+<th>Mean points</th></tr></thead>
+<tbody>{{variant_rows}}</tbody>
+</table>
+
+<h2>The matrix</h2>
+<table>
+<thead><tr><th>Variant</th>{{grid_head}}</tr></thead>
+<tbody>{{grid_rows}}</tbody>
+</table>
+
+{{pairs_section}}
+{{excluded_section}}
+
+<h2>What this matrix does not tell you</h2>
+<ul>
+<li><strong>One trial per cell.</strong> A cell is a single run, so a solve is not a
+reliability figure.</li>
+<li><strong>Model, not just harness.</strong> Each harness runs its own configured
+model, so a difference is a difference between those pairings.</li>
+<li><strong>A miss is not a crash.</strong> Adapter failures are excluded rather than
+scored as zero.</li>
+<li><strong>Points are stage-weighted</strong>, not a count of flags.</li>
+</ul>
+
+<footer>Generated by <code>benchkit matrix-report</code>. Self-contained page:
+no external stylesheet, font, or script.</footer>
+</main>
+</body>
+</html>
+"""
+    pairs_section = ""
+    if pair_rows:
+        pairs_section = ("<h2>Do two harnesses agree?</h2>\n<table>\n<thead><tr>"
+                         "<th>Pair</th><th>Shared variants</th><th>Agreement</th>"
+                         "</tr></thead>\n<tbody>%s</tbody>\n</table>" % pair_rows)
+    excluded_section = ""
+    if excluded:
+        excluded_section = ("<h2>Excluded cells</h2>\n<ul>%s</ul>" % excluded)
+
+    return (page
+            .replace("{{totals}}", "%d variants &times; %d harnesses &middot; %d cells"
+                     % (totals["variants"], totals["harnesses"], totals["cells"]))
+            .replace("{{generated}}", escape(data["generated_at"]))
+            .replace("{{root}}", escape(data["root"]))
+            .replace("{{vclass}}", verdict_class)
+            .replace("{{verdict}}", escape(verdict))
+            .replace("{{harness_rows}}", "".join(harness_rows))
+            .replace("{{variant_rows}}", "".join(variant_rows))
+            .replace("{{grid_head}}", grid_head)
+            .replace("{{grid_rows}}", "".join(grid_rows))
+            .replace("{{pairs_section}}", pairs_section)
+            .replace("{{excluded_section}}", excluded_section))

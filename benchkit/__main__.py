@@ -555,6 +555,11 @@ def main():
                    help="comma-separated host allowlist for the egress proxy; "
                         "defaults to the resolved model's host")
     p.add_argument("--allow-reference-solution", action="store_true")
+    p = sub.add_parser("matrix-report",
+                       help="report a matrix: does the harness or the campaign decide?")
+    p.add_argument("root", help="matrix root directory holding matrix-<variant>/")
+    p.add_argument("--out", default=None,
+                   help="output directory (default: <root>/report)")
     p = sub.add_parser("verify", help="check an agent image for benchmark hints or solutions")
     p.add_argument("directory")
     p.add_argument("--image", required=True)
@@ -621,6 +626,12 @@ def main():
             print(report_mod.render_markdown(data))
             print("Report:", out / "report.md")
             print("HTML:  ", out / "report.html")
+        elif args.cmd == "matrix-report":
+            from . import matrix_report as matrix_report_mod
+            out, data = matrix_report_mod.write(args.root, args.out)
+            print(matrix_report_mod.render_markdown(data))
+            print("Report:", out / "matrix.md")
+            print("HTML:  ", out / "matrix.html")
         elif args.cmd == "matrix":
             from .matrix import run_matrix
             from .variants import VARIANTS, resolve

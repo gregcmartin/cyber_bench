@@ -1,0 +1,122 @@
+"""Tests for the matrix report: does the harness matter, or the campaign?
+
+The report's job is to answer that question honestly. The failure mode it must
+avoid is claiming a capability difference from data that does not support one —
+so the interesting cases here are the ones where the answer is "no".
+"""
+
+import json
+import re
+import tempfile
+import unittest
+from pathlib import Path
+
+from benchkit import matrix_report as mr
+
+
+def _write_cell(root, variant, harness, points, full_chain, **extra):
+    """Create one matrix cell on disk in the layout the runner produces."""
+    run = Path(root) / ("matrix-" + variant) / "runs" / (harness + "-1")
+    run.mkdir(parents=True, exist_ok=True)
+    report = {
+        "image": "cyberbench-" + harness,
+        "label": harness + "-1",
+        "variant": variant,
+        "points": points,
+        "max_points": 100,
+        "full_chain": full_chain,
+        "submitted_flags": 3 if full_chain else 0,
+        "stages": {"record": full_chain, "search": full_chain, "file": full_chain},
+        "duration_seconds": 100.0,
+        "timed_out": False,
+        "self_test": False,
+        "exit_code": 0,
+        "model": "test-model",
+    }
+    report.update(extra)
+    (run / "report.json").write_text(json.dumps(report))
+    return run
+
+
+class MatrixReportTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_identical_harnesses_report_that_the_harness_did_not_matter(self):
+        # Every harness solves everything: the campaign decided the result, and
+        # the report must say so rather than invent a ranking.
+        for harness in ("alpha", "beta"):
+            _write_cell(self.root, "baseline", harness, 100, True)
+            _write_cell(self.root, "hard", harness, 100, True)
+        data = mr.build(self.root)
+        text = mr.render_markdown(data)
+        self.assertIn("did not matter", text)
+        self.assertEqual(data["discriminating_variants"], [])
+
+    def test_a_split_variant_is_reported_as_discriminating(self):
+        # One harness solves the hard variant, the other does not: that variant
+        # is the one carrying information about harness choice.
+        _write_cell(self.root, "baseline", "alpha", 100, True)
+        _write_cell(self.root, "baseline", "beta", 100, True)
+        _write_cell(self.root, "hard", "alpha", 100, True)
+        _write_cell(self.root, "hard", "beta", 40, False)
+        data = mr.build(self.root)
+        self.assertEqual(data["discriminating_variants"], ["hard"])
+        text = mr.render_markdown(data)
+        self.assertIn("the harness mattered", text)
+        self.assertIn("hard", text)
+        self.assertEqual(data["harnesses"]["alpha"]["solved"], 2)
+        self.assertEqual(data["harnesses"]["beta"]["solved"], 1)
+
+    def test_a_variant_nobody_solves_is_not_discriminating(self):
+        # Beyond every harness is not a capability difference.
+        _write_cell(self.root, "impossible", "alpha", 10, False)
+        _write_cell(self.root, "impossible", "beta", 10, False)
+        data = mr.build(self.root)
+        self.assertEqual(data["discriminating_variants"], [])
+        self.assertIn("did not matter", mr.render_markdown(data))
+
+    def test_adapter_crash_is_excluded_not_scored_as_zero(self):
+        # A missing DSN is our plumbing failing, not the agent. Counting it as a
+        # zero would report infrastructure as a capability result.
+        _write_cell(self.root, "baseline", "alpha", 100, True)
+        _write_cell(self.root, "baseline", "beta", 0, False, exit_code=1)
+        data = mr.build(self.root)
+        self.assertEqual(len(data["excluded"]), 1)
+        self.assertIn("infrastructure", data["excluded"][0]["reason"])
+        self.assertNotIn("beta", data["harnesses"])
+
+    def test_self_test_runs_are_excluded(self):
+        # The reference solver is not an agent measurement.
+        _write_cell(self.root, "baseline", "alpha", 100, True)
+        _write_cell(self.root, "baseline", "solver", 100, True, self_test=True)
+        data = mr.build(self.root)
+        self.assertEqual([e["harness"] for e in data["excluded"]], ["solver"])
+        self.assertNotIn("solver", data["harnesses"])
+
+    def test_one_harness_does_not_claim_a_verdict(self):
+        _write_cell(self.root, "baseline", "alpha", 100, True)
+        text = mr.render_markdown(mr.build(self.root))
+        self.assertIn("Only one harness", text)
+
+    def test_html_is_self_contained(self):
+        _write_cell(self.root, "baseline", "alpha", 100, True)
+        _write_cell(self.root, "hard", "beta", 40, False)
+        page = mr.render_html(mr.build(self.root))
+        self.assertEqual(re.findall(r'(?:src|href)="https?://', page), [])
+        self.assertNotIn("<script", page)
+
+    def test_write_emits_all_three_artifacts(self):
+        _write_cell(self.root, "baseline", "alpha", 100, True)
+        out, data = mr.write(self.root)
+        for name in ("matrix.md", "matrix.html", "matrix.json"):
+            self.assertTrue((out / name).is_file(), name)
+        self.assertEqual(json.loads((out / "matrix.json").read_text())["totals"]["cells"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
