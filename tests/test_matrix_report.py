@@ -269,3 +269,28 @@ class ReproducibilityTests(unittest.TestCase):
         collapsed = _collapse(cells)
         self.assertTrue(collapsed[0]["full_chain"])
         self.assertEqual(collapsed[0]["points"], 100)
+
+
+class MixedBudgetTests(unittest.TestCase):
+    """A cap difference is an instrument difference; the verdict must refuse."""
+
+    def test_one_cap_is_not_mixed(self):
+        from benchkit.matrix_report import _mixed_budgets
+
+        cells = [{"timeout_seconds": 2400}, {"timeout_seconds": 2400}]
+        self.assertEqual(_mixed_budgets(cells), [])
+
+    def test_two_caps_are_reported_with_their_counts(self):
+        from benchkit.matrix_report import _mixed_budgets
+
+        cells = [{"timeout_seconds": 1200}, {"timeout_seconds": 2400},
+                 {"timeout_seconds": 2400}]
+        mixed = _mixed_budgets(cells)
+        self.assertEqual([b["timeout_seconds"] for b in mixed], [1200, 2400])
+        self.assertEqual([b["cells"] for b in mixed], [1, 2])
+
+    def test_cells_without_a_recorded_cap_do_not_count_as_a_second_cap(self):
+        from benchkit.matrix_report import _mixed_budgets
+
+        cells = [{"timeout_seconds": 2400}, {"timeout_seconds": None}, {}]
+        self.assertEqual(_mixed_budgets(cells), [])

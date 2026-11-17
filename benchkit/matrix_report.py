@@ -176,6 +176,23 @@ def _unstable_cells(cells):
     return unstable
 
 
+def _mixed_budgets(cells):
+    """Cells measured under different time caps, which cannot be compared.
+
+    A cap is part of the instrument. If one harness's cells were measured at
+    1200s and another's at 2400s, a difference between them may be the cap
+    rather than the harness, and no statistic in this report can separate the
+    two. Reported so the verdict can refuse to be drawn.
+    """
+    caps = sorted({c.get("timeout_seconds") for c in cells
+                   if c.get("timeout_seconds")})
+    if len(caps) < 2:
+        return []
+    return [{"timeout_seconds": cap,
+             "cells": sum(1 for c in cells if c.get("timeout_seconds") == cap)}
+            for cap in caps]
+
+
 def _permutation_harness_effect(cells, trials=2000):
     """How surprising is the observed spread in solve rate if the harness were irrelevant?
 
@@ -369,6 +386,7 @@ def build(root):
         "harness_effect": _permutation_harness_effect(cells),
         "variance": _variance_decomposition(cells),
         "unstable_cells": _unstable_cells(cells),
+        "mixed_budgets": _mixed_budgets(cells),
         "totals": {
             "cells": len(cells),
             "solved": sum(1 for c in cells if c["full_chain"]),
@@ -410,6 +428,19 @@ def render_markdown(data):
         add("**Only one harness has been measured**, so this matrix cannot yet say "
             "whether the harness matters — there is nothing to compare it against. "
             "The per-variant table below still shows which mechanics it handled.")
+    elif data.get("mixed_budgets"):
+        # Refuse the verdict rather than qualify it. A cap difference is a
+        # difference in the instrument, and no number below can separate it from
+        # a difference in the harness.
+        add("**No verdict: these cells were not measured under the same time cap.** "
+            "The caps present are %s. A cap is part of the instrument — a harness "
+            "measured at %ss cannot be compared with one measured at %ss, because a "
+            "difference between them may be the clock rather than the agent. Re-run "
+            "the matrix at a single cap before drawing a conclusion."
+            % (", ".join("%ss (%d cells)" % (b["timeout_seconds"], b["cells"])
+                         for b in data["mixed_budgets"]),
+               data["mixed_budgets"][0]["timeout_seconds"],
+               data["mixed_budgets"][-1]["timeout_seconds"]))
     elif spread == 0 and not disc:
         add("**Verdict: the harness did not matter on this matrix.** Every harness "
             "reached the same outcome on every variant, so the campaign decided the "
