@@ -381,6 +381,10 @@ def run_agent(instance_dir, image, project, timeout, label, command,
                   "full_chain": False, "error": str(exc)}
     report.update({"image": image, "label": run_dir.name, "duration_seconds": duration,
                    "exit_code": exit_code, "timed_out": timed_out,
+                   # The budget this cell was measured under. A timeout is only
+                   # interpretable next to the cap that produced it, and a rerun at
+                   # a longer cap must be distinguishable from the run it replaces.
+                   "timeout_seconds": timeout,
                    "self_test": bool(allow_reference_solution),
                    # A resumed trial's duration is cumulative across attempts, and
                    # a run that hit the cap is incomplete regardless of its score.

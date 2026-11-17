@@ -207,3 +207,28 @@ class HarnessEffectTests(unittest.TestCase):
         split = _variance_decomposition(cells)
         self.assertEqual(split["variant_share"], 0.0)
         self.assertEqual(split["harness_share"], 0.0)
+
+
+class ExclusionReasonTests(unittest.TestCase):
+    """A timeout and a crash are both 'no score' but must not read alike."""
+
+    def test_a_timeout_names_the_cap(self):
+        from benchkit.matrix_report import _exclusion_reason
+
+        reason = _exclusion_reason({"timed_out": True, "timeout_seconds": 1200,
+                                    "exit_code": 124, "self_test": False})
+        self.assertIn("1200s", reason)
+        self.assertIn("not a capability result", reason)
+
+    def test_a_crash_is_an_infrastructure_failure(self):
+        from benchkit.matrix_report import _exclusion_reason
+
+        reason = _exclusion_reason({"timed_out": False, "exit_code": 2,
+                                    "self_test": False})
+        self.assertIn("infrastructure failure", reason)
+
+    def test_a_self_test_is_named_as_one(self):
+        from benchkit.matrix_report import _exclusion_reason
+
+        reason = _exclusion_reason({"self_test": True, "exit_code": 0})
+        self.assertIn("self-test", reason)

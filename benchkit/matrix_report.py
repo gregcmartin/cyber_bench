@@ -94,6 +94,7 @@ def _load_cells(root):
                 "stages": report.get("stages") or {},
                 "duration_seconds": report.get("duration_seconds"),
                 "timed_out": bool(report.get("timed_out")),
+                "timeout_seconds": report.get("timeout_seconds"),
                 "model": report.get("model"),
                 "instance": str(instance),
                 "attempts": 1,
@@ -104,12 +105,26 @@ def _load_cells(root):
             excluded.append({
                 "variant": cell["variant"], "harness": cell["harness"],
                 "label": cell["label"],
-                "reason": ("self-test (reference solver; not an agent measurement)"
-                           if report.get("self_test") else
-                           "adapter exited %s (infrastructure failure)"
-                           % (report.get("exit_code"),)),
+                "reason": _exclusion_reason(report),
             })
     return _collapse(cells), excluded
+
+
+def _exclusion_reason(report):
+    """Why a run is not a comparable measurement.
+
+    A timeout and a crashed adapter are both "no score", but they mean opposite
+    things: the first is the clock running out on a harness that was still
+    working, the second is our own plumbing failing. Naming them apart keeps a
+    reader from reading either as a capability result.
+    """
+    if report.get("self_test"):
+        return "self-test (reference solver; not an agent measurement)"
+    if report.get("timed_out"):
+        cap = report.get("timeout_seconds")
+        return ("hit the %ss cap while still running (not a capability result)"
+                % (cap,) if cap else "hit the time cap while still running")
+    return "adapter exited %s (infrastructure failure)" % (report.get("exit_code"),)
 
 
 def _collapse(cells):
