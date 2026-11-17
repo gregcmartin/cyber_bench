@@ -139,14 +139,24 @@ def main():
     env = dict(os.environ)
     if DSN:
         env["ANTIFOX_PG_DSN"] = DSN
+    # The server logs continuously. A pipe nobody drains fills up and blocks it
+    # mid-write, so it stops answering the API entirely -- the same failure ARTEX
+    # hit. A file cannot block, and it is what makes a boot failure diagnosable
+    # instead of a bare "did not become healthy".
+    log_path = Path(DATA_DIR) / "antifox.log"
+    log_file = open(log_path, "w")
     server = subprocess.Popen([BINARY, "-addr", "127.0.0.1:%d" % PORT,
                                "-data", DATA_DIR],
                               env=env,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              stdout=log_file, stderr=subprocess.STDOUT,
                               text=True)
     try:
         if not wait_up(time.time() + 90):
-            log("antifox did not become healthy")
+            log("antifox did not become healthy; server log follows")
+            try:
+                print(log_path.read_text()[-4000:], flush=True)
+            except OSError:
+                pass
             return 1
         token = authenticate()
         if not token:

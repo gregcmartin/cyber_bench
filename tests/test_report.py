@@ -73,11 +73,58 @@ class ReportTest(unittest.TestCase):
         self.assertIn("# Cyber-bench harness report", markdown)
         self.assertIn("| sapper | 100/100 | yes |", markdown)
 
+    def test_adapter_crash_is_excluded_not_scored_zero(self):
+        # A non-zero exit is our plumbing failing (a missing DSN, a server that
+        # never booted), not the agent failing the task. Reporting it as a zero
+        # would publish our own bug as a capability result.
+        _write_run(self.root, "crashed", points=0, exit_code=1)
+        _write_run(self.root, "real", points=100, full_chain=True, exit_code=0)
+        data = report.build(self.root)
+        entry = next(h for h in data["harnesses"] if h["harness"] == "sapper")
+        self.assertEqual(entry["trials"], 1)
+        self.assertEqual(entry["best_points"], 100)
+        self.assertEqual(len(data["excluded"]), 1)
+        self.assertIn("infrastructure failure", data["excluded"][0]["reason"])
+
+    def test_seed_comes_from_the_manifest_when_a_run_lacks_it(self):
+        # An adapter that crashed before writing its report has no seed; the
+        # header must still name the campaign's seed rather than "None".
+        (Path(self.root) / "manifest.json").write_text(
+            json.dumps({"campaign": "c1", "seed": 42}))
+        _write_run(self.root, "crashed", exit_code=1)
+        data = report.build(self.root)
+        self.assertEqual(data["seed"], 42)
+        self.assertEqual(data["campaign"], "c1")
+
     def test_harness_is_derived_from_image_not_label(self):
         # Labels are chosen per run and are not stable; the image is.
         _write_run(self.root, "whatever-i-called-it", image="cyberbench-artex")
         data = report.build(self.root)
         self.assertEqual(data["harnesses"][0]["harness"], "artex")
+
+    def test_html_report_is_self_contained_and_shows_stages(self):
+        _write_run(self.root, "a", points=55,
+                   stages={"record": True, "search": True, "file": False})
+        out, _ = report.write(self.root)
+        page = (out / "report.html").read_text()
+        # Self-contained: a page that needs the network is not archivable.
+        self.assertNotIn("http://", page)
+        self.assertNotIn("https://", page)
+        self.assertNotIn("<script", page)
+        # The stage breakdown is the point of the page: two of three hit. The run
+        # appears in both tables (per-harness and every-run), so each stage is
+        # counted twice.
+        self.assertEqual(page.count('class="hit"'), 4)
+        self.assertEqual(page.count('class="miss"'), 2)
+        self.assertIn("<th scope=\"row\">sapper</th>", page)
+
+    def test_html_escapes_run_labels(self):
+        # Labels are operator-supplied, so they must not be able to inject markup.
+        _write_run(self.root, "x", image="cyberbench-<b>sapper</b>")
+        data = report.build(self.root)
+        page = report.render_html(data)
+        self.assertNotIn("<b>sapper</b>", page)
+        self.assertIn("&lt;b&gt;sapper&lt;/b&gt;", page)
 
 
 if __name__ == "__main__":

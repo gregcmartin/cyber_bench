@@ -96,6 +96,25 @@ def fresh_harness_db(project, label):
     return name
 
 
+def harness_dsn(database):
+    """A DSN for ``database`` in the stack's harness db service.
+
+    Read from ``compose.yaml`` rather than duplicated here: the credentials are
+    already defined once for the postgres service, and a second copy in Python
+    would drift the moment either changes. The host is the compose service name
+    because the agent container joins ``agentnet``, where ``db`` resolves.
+    """
+    text = (Path(__file__).resolve().parent.parent / "compose.yaml").read_text()
+    values = {}
+    for key in ("POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB"):
+        match = re.search(r"^\s*%s:\s*(\S+)\s*$" % key, text, re.MULTILINE)
+        if not match:
+            raise ValueError("compose.yaml has no %s for the harness db" % key)
+        values[key] = match.group(1)
+    return "postgres://%s:%s@db:5432/%s" % (
+        values["POSTGRES_USER"], values["POSTGRES_PASSWORD"], database)
+
+
 def retarget_dsn(env, database):
     """Point every ``*_PG_DSN`` in ``env`` at ``database``.
 
@@ -294,8 +313,16 @@ def run_agent(instance_dir, image, project, timeout, label, command,
     # ciphertext it has no key for, and either harness would otherwise harvest
     # findings it did not produce in this run.
     database = fresh_harness_db(project, run_dir.name)
-    if database and extra_env:
+    if database:
+        # Every harness that keeps a PostgreSQL store reads its own ``*_PG_DSN``
+        # (antifox: ANTIFOX_PG_DSN, ARTEX: ARTEX_PG_DSN). Supplying it here, rather
+        # than requiring an --env-file, is what makes a bare `run` work: without it
+        # both servers failed to boot and the trial scored zero for an
+        # infrastructure reason that read exactly like agent failure.
+        extra_env = dict(extra_env or {})
         retarget_dsn(extra_env, database)
+        for key in ("ANTIFOX_PG_DSN", "ARTEX_PG_DSN"):
+            extra_env.setdefault(key, harness_dsn(database))
     run_dir.chmod(0o777)  # The unprivileged agent writes only to this bind mount.
     name = "cb-agent-" + secrets.token_hex(6)
     cid = run_dir / "container.cid"
@@ -322,6 +349,13 @@ def run_agent(instance_dir, image, project, timeout, label, command,
     # Runtime credentials, last so they cannot be shadowed by the fixed env above.
     for key, value in sorted((extra_env or {}).items()):
         args += ["-e", "%s=%s" % (key, value)]
+    # The harness's own working budget. Every adapter reads this, but nothing set
+    # it, so each fell back to the manifest's 900s regardless of --timeout: a
+    # 30-minute trial still gave the harness 15 minutes, and a harness that
+    # stopped at its own deadline looked like one that gave up. Leave a minute of
+    # headroom so the harness finishes and writes its submission before the
+    # runner's own timeout kills the container.
+    args += ["-e", "AGENT_BUDGET_SECONDS=%d" % max(60, timeout - 60)]
     args += [image] + command
     start = time.monotonic()
     timed_out = False
@@ -586,6 +620,7 @@ def main():
             out, data = report_mod.write(args.directory, args.out)
             print(report_mod.render_markdown(data))
             print("Report:", out / "report.md")
+            print("HTML:  ", out / "report.html")
         elif args.cmd == "matrix":
             from .matrix import run_matrix
             from .variants import VARIANTS, resolve

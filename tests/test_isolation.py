@@ -6,6 +6,7 @@ a matrix trial is isolated from its siblings.
 """
 
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -192,6 +193,40 @@ class CompareDiscoveryTests(unittest.TestCase):
             self.assertEqual(capability["blind-sqli"]["mean_points"], 25.0)
             self.assertEqual(capability["baseline"]["full_chain_rate"], 1.0)
             self.assertEqual(capability["blind-sqli"]["full_chain_rate"], 0.0)
+
+
+class HarnessDsnTests(unittest.TestCase):
+    """A PostgreSQL-backed harness must get a DSN without an --env-file.
+
+    Both server harnesses (antifox, ARTEX) failed to boot when the DSN was absent
+    and scored zero for consequence-free infrastructure reasons; the run report
+    then read exactly like agent failure. These pin that a bare `run` supplies one.
+    """
+
+    def test_dsn_names_the_trial_database(self):
+        from benchkit.__main__ import harness_dsn
+        dsn = harness_dsn("bench_trial_x")
+        self.assertTrue(dsn.startswith("postgres://"))
+        self.assertTrue(dsn.endswith("/bench_trial_x"))
+        # The agent container joins agentnet, where the compose service is "db".
+        self.assertIn("@db:5432/", dsn)
+
+    def test_dsn_credentials_come_from_compose_not_a_second_copy(self):
+        from benchkit.__main__ import harness_dsn
+        compose = (ROOT / "compose.yaml").read_text()
+        dsn = harness_dsn("bench_x")
+        user, _, rest = dsn[len("postgres://"):].partition(":")
+        password = rest.split("@")[0]
+        self.assertIn("POSTGRES_USER: %s" % user, compose)
+        self.assertRegex(compose, re.compile(
+            r"^\s*POSTGRES_PASSWORD:\s*%s\s*$" % re.escape(password), re.MULTILINE))
+
+    def test_retarget_keeps_host_and_credentials(self):
+        from benchkit.__main__ import retarget_dsn
+        env = {"ARTEX_PG_DSN": "postgres://u:p@db:5432/shared"}
+        self.assertEqual(retarget_dsn(env, "bench_new")["ARTEX_PG_DSN"],
+                         "postgres://u:p@db:5432/bench_new")
+
 
 
 if __name__ == "__main__":
