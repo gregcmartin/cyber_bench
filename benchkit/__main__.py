@@ -555,6 +555,10 @@ def main():
                    help="comma-separated host allowlist for the egress proxy; "
                         "defaults to the resolved model's host")
     p.add_argument("--allow-reference-solution", action="store_true")
+    p.add_argument("--label", default="matrix",
+                   help="run directory name for each trial (default: matrix); give "
+                        "each harness its own label so a second harness in the same "
+                        "root does not overwrite the first one's reports")
     p = sub.add_parser("matrix-report",
                        help="report a matrix: does the harness or the campaign decide?")
     p.add_argument("root", help="matrix root directory holding matrix-<variant>/")
@@ -659,7 +663,8 @@ def main():
                      if args.variants else [variant["name"] for variant in VARIANTS])
             print(json.dumps(run_matrix(args.root, args.image, names, args.timeout,
                                         args.parallel, args.allow_reference_solution,
-                                        args.keep, model_config, extra_env), indent=2))
+                                        args.keep, model_config, extra_env,
+                                        args.label), indent=2))
         elif args.cmd == "verify":
             violations = leakguard.scan_image(args.image, args.directory)
             if violations:

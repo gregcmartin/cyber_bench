@@ -65,7 +65,13 @@ def _wilson(successes, trials, z=1.96):
 
 
 def _load_cells(root):
-    """Every measured cell in a matrix root: one per (variant, harness)."""
+    """Every measured cell in a matrix root: one per (variant, harness).
+
+    A variant can hold more than one run for the same harness — a retry after a
+    fix, or two harnesses sharing a root under different labels. The cell keeps
+    the best attempt and records how many there were, so a retried cell is not
+    counted twice and a later, better run is not hidden by an earlier one.
+    """
     root = Path(root)
     cells = []
     excluded = []
@@ -89,6 +95,7 @@ def _load_cells(root):
                 "timed_out": bool(report.get("timed_out")),
                 "model": report.get("model"),
                 "instance": str(instance),
+                "attempts": 1,
             }
             if _is_measured(report) and not _is_infrastructure_failure(report):
                 cells.append(cell)
@@ -101,7 +108,24 @@ def _load_cells(root):
                            "adapter exited %s (infrastructure failure)"
                            % (report.get("exit_code"),)),
             })
-    return cells, excluded
+    return _collapse(cells), excluded
+
+
+def _collapse(cells):
+    """Keep the best attempt per (variant, harness), counting the attempts."""
+    best = {}
+    for cell in cells:
+        key = (cell["variant"], cell["harness"])
+        prior = best.get(key)
+        if prior is None:
+            best[key] = cell
+            continue
+        prior["attempts"] += 1
+        # A full chain beats any partial score; otherwise the higher score wins.
+        if (cell["full_chain"], cell["points"]) > (prior["full_chain"], prior["points"]):
+            cell["attempts"] = prior["attempts"]
+            best[key] = cell
+    return [best[key] for key in sorted(best)]
 
 
 def _aggregate(cells):

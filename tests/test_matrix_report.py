@@ -14,13 +14,13 @@ from pathlib import Path
 from benchkit import matrix_report as mr
 
 
-def _write_cell(root, variant, harness, points, full_chain, **extra):
+def _write_cell(root, variant, harness, points, full_chain, label=None, **extra):
     """Create one matrix cell on disk in the layout the runner produces."""
-    run = Path(root) / ("matrix-" + variant) / "runs" / (harness + "-1")
+    run = Path(root) / ("matrix-" + variant) / "runs" / (label or harness + "-1")
     run.mkdir(parents=True, exist_ok=True)
     report = {
         "image": "cyberbench-" + harness,
-        "label": harness + "-1",
+        "label": label or harness + "-1",
         "variant": variant,
         "points": points,
         "max_points": 100,
@@ -116,6 +116,18 @@ class MatrixReportTests(unittest.TestCase):
         for name in ("matrix.md", "matrix.html", "matrix.json"):
             self.assertTrue((out / name).is_file(), name)
         self.assertEqual(json.loads((out / "matrix.json").read_text())["totals"]["cells"], 1)
+
+    def test_a_retried_cell_keeps_the_best_attempt(self):
+        # A variant rerun after a fix must not be counted twice, and the better
+        # run must win regardless of which one is newer on disk.
+        _write_cell(self.root, "hard", "alpha", 0, False, label="alpha-first")
+        _write_cell(self.root, "hard", "alpha", 100, True, label="alpha-retry")
+        data = mr.build(self.root)
+        self.assertEqual(data["totals"]["cells"], 1)
+        cell = data["cells"][0]
+        self.assertEqual(cell["points"], 100)
+        self.assertEqual(cell["attempts"], 2)
+        self.assertEqual(data["harnesses"]["alpha"]["solved"], 1)
 
 
 if __name__ == "__main__":

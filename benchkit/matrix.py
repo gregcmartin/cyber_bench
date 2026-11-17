@@ -28,7 +28,7 @@ def _project(variant_name):
 
 
 def _trial(root, image, variant_name, timeout, allow_reference_solution, keep,
-           model_config=None, extra_env=None):
+           model_config=None, extra_env=None, label="matrix"):
     """Prepare, bring up, run and tear down one variant. Returns a result dict."""
     # Imported here rather than at module scope: __main__ imports this module,
     # so a top-level import would be circular.
@@ -51,7 +51,7 @@ def _trial(root, image, variant_name, timeout, allow_reference_solution, keep,
         compose(directory, "up", project)
         wait_ready(directory)
         run_dir, report = run_agent(
-            directory, image, project, timeout, "matrix", [],
+            directory, image, project, timeout, label, [],
             allow_reference_solution=allow_reference_solution,
             # Without these a matrix trial has no model to call and every variant
             # scores zero for the same non-reason.
@@ -79,11 +79,15 @@ def _trial(root, image, variant_name, timeout, allow_reference_solution, keep,
 
 
 def run_matrix(root, image, variants, timeout, parallel, allow_reference_solution=False,
-               keep=False, model_config=None, extra_env=None):
+               keep=False, model_config=None, extra_env=None, label="matrix"):
     """Run ``variants`` (names) against ``image``; return per-variant results.
 
     ``parallel`` trials run at once. Each owns a port slot and a compose project,
     so the limit is host resources rather than port conflicts.
+
+    ``label`` names each run directory. It defaults to "matrix", so a second
+    harness in the same root must pass its own label or it would overwrite the
+    first harness's reports.
     """
     if parallel < 1:
         raise MatrixError("--parallel must be at least 1")
@@ -92,7 +96,7 @@ def run_matrix(root, image, variants, timeout, parallel, allow_reference_solutio
 
     def one(variant_name):
         return _trial(root, image, variant_name, timeout, allow_reference_solution,
-                      keep, model_config, extra_env)
+                      keep, model_config, extra_env, label)
 
     if parallel == 1:
         results = [one(name) for name in variants]
