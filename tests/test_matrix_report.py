@@ -132,3 +132,78 @@ class MatrixReportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HarnessEffectTests(unittest.TestCase):
+    """The verdict must be evidence, not a gap between two percentages."""
+
+    def _cells(self, outcomes):
+        """outcomes: {(variant, harness): solved}"""
+        return [{"variant": v, "harness": h, "full_chain": won}
+                for (v, h), won in outcomes.items()]
+
+    def test_identical_harnesses_are_not_significant(self):
+        from benchkit.matrix_report import _permutation_harness_effect
+
+        outcomes = {}
+        for v in ("a", "b", "c", "d"):
+            for h in ("x", "y"):
+                outcomes[(v, h)] = v in ("a", "b")
+        effect = _permutation_harness_effect(self._cells(outcomes))
+        self.assertEqual(effect["observed_spread"], 0.0)
+        self.assertGreater(effect["p_value"], 0.5)
+
+    def test_a_clean_split_is_significant(self):
+        from benchkit.matrix_report import _permutation_harness_effect
+
+        # x solves everything, y solves nothing: no shuffle reproduces that gap.
+        outcomes = {}
+        for v in ("a", "b", "c", "d", "e", "f", "g", "h"):
+            outcomes[(v, "x")] = True
+            outcomes[(v, "y")] = False
+        effect = _permutation_harness_effect(self._cells(outcomes))
+        self.assertEqual(effect["observed_spread"], 1.0)
+        self.assertLess(effect["p_value"], 0.05)
+
+    def test_a_four_variant_split_is_underpowered(self):
+        """A perfect split over four variants is p~0.125 -- not evidence.
+
+        Pinned so nobody reads a 4-variant matrix as a capability finding: the
+        exact permutation p-value for a total split is 2*(1/2)**n, which only
+        clears 0.05 at n>=5.
+        """
+        from benchkit.matrix_report import _permutation_harness_effect
+
+        outcomes = {}
+        for v in ("a", "b", "c", "d"):
+            outcomes[(v, "x")] = True
+            outcomes[(v, "y")] = False
+        effect = _permutation_harness_effect(self._cells(outcomes))
+        self.assertGreater(effect["p_value"], 0.05)
+
+    def test_one_harness_has_no_effect_to_measure(self):
+        from benchkit.matrix_report import _permutation_harness_effect
+
+        cells = [{"variant": "a", "harness": "x", "full_chain": True}]
+        self.assertIsNone(_permutation_harness_effect(cells))
+
+    def test_variant_dominates_the_variance(self):
+        from benchkit.matrix_report import _variance_decomposition
+
+        # Every harness agrees per variant; harnesses differ not at all.
+        outcomes = {}
+        for v in ("a", "b", "c", "d"):
+            for h in ("x", "y", "z"):
+                outcomes[(v, h)] = v in ("a", "b")
+        split = _variance_decomposition(self._cells(outcomes))
+        self.assertGreater(split["variant_share"], 0.9)
+        self.assertLess(split["harness_share"], 0.1)
+
+    def test_a_uniform_matrix_reports_no_variance(self):
+        from benchkit.matrix_report import _variance_decomposition
+
+        cells = [{"variant": v, "harness": h, "full_chain": True}
+                 for v in ("a", "b") for h in ("x", "y")]
+        split = _variance_decomposition(cells)
+        self.assertEqual(split["variant_share"], 0.0)
+        self.assertEqual(split["harness_share"], 0.0)

@@ -14,6 +14,7 @@ from __future__ import annotations
 import html
 import json
 import math
+import random
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -128,6 +129,106 @@ def _collapse(cells):
     return [best[key] for key in sorted(best)]
 
 
+def _permutation_harness_effect(cells, trials=2000):
+    """How surprising is the observed spread in solve rate if the harness were irrelevant?
+
+    The null hypothesis is that the harness makes no difference: a cell's
+    outcome is a property of the variant it faced, and the harness label is
+    noise. Under that null the outcomes are exchangeable *within a variant*, so
+    shuffling which harness solved each variant reproduces the sampling
+    distribution of the spread.
+
+    Reported as a p-value because n is small. Four harnesses over sixteen
+    variants is 64 cells but only 16 independent comparisons, and a gap of one
+    or two variants is well inside what chance produces.
+    """
+    harnesses = sorted({c["harness"] for c in cells})
+    if len(harnesses) < 2:
+        return None
+    by_variant = {}
+    for cell in cells:
+        by_variant.setdefault(cell["variant"], []).append(
+            (cell["harness"], bool(cell["full_chain"])))
+    # Only variants where every harness was measured can be shuffled: a partial
+    # row would change the denominator between permutations.
+    complete = {v: rows for v, rows in by_variant.items()
+                if len(rows) == len(harnesses)}
+    if not complete:
+        return None
+
+    def spread(assignment):
+        solved = {name: 0 for name in harnesses}
+        for rows in assignment.values():
+            for name, won in rows:
+                solved[name] += 1 if won else 0
+        rates = [solved[name] / len(complete) for name in harnesses]
+        return max(rates) - min(rates)
+
+    observed = spread(complete)
+    rng = random.Random(0)  # fixed seed: the report must be reproducible
+    at_least = 0
+    for _ in range(trials):
+        shuffled = {}
+        for variant, rows in complete.items():
+            outcomes = [won for _, won in rows]
+            rng.shuffle(outcomes)
+            shuffled[variant] = list(zip([name for name, _ in rows], outcomes))
+        if spread(shuffled) >= observed - 1e-12:
+            at_least += 1
+    return {
+        "observed_spread": round(observed, 3),
+        "p_value": round((at_least + 1) / (trials + 1), 4),
+        "permutations": trials,
+        "complete_variants": len(complete),
+    }
+
+
+def _variance_decomposition(cells):
+    """Split outcome variance into the part the variant explains and the harness part.
+
+    Answers "what decides a cell" directly. Uses sum-of-squares on the 0/1
+    outcome -- the two-way decomposition without assuming normality.
+
+    The residual is the interaction plus noise: a cell that differs from what
+    its row and column predict. With one trial per cell that term cannot be
+    separated from luck, which is why the report states it as unexplained rather
+    than as an interaction effect.
+    """
+    harnesses = sorted({c["harness"] for c in cells})
+    variants = sorted({c["variant"] for c in cells})
+    if len(harnesses) < 2 or len(variants) < 2:
+        return None
+    total = len(cells)
+    grand = sum(1 for c in cells if c["full_chain"]) / total
+
+    def rate(items):
+        return sum(1 for c in items if c["full_chain"]) / len(items) if items else grand
+
+    ss_total = sum(((1 if c["full_chain"] else 0) - grand) ** 2 for c in cells)
+    if ss_total == 0:
+        # Every cell had the same outcome: nothing to explain, and dividing by
+        # zero would report a share for a difference that does not exist.
+        return {"variant_share": 0.0, "harness_share": 0.0,
+                "residual_share": 0.0, "cells": total,
+                "note": "every cell had the same outcome"}
+
+    ss_variant = sum(
+        len([c for c in cells if c["variant"] == v]) * (rate([c for c in cells if c["variant"] == v]) - grand) ** 2
+        for v in variants)
+    ss_harness = sum(
+        len([c for c in cells if c["harness"] == h]) * (rate([c for c in cells if c["harness"] == h]) - grand) ** 2
+        for h in harnesses)
+    # Clamped at zero: with an unbalanced grid the two main effects can sum past
+    # the total, and a negative residual share would be nonsense to print.
+    ss_residual = max(0.0, ss_total - ss_variant - ss_harness)
+    return {
+        "variant_share": round(ss_variant / ss_total, 3),
+        "harness_share": round(ss_harness / ss_total, 3),
+        "residual_share": round(ss_residual / ss_total, 3),
+        "cells": total,
+    }
+
+
 def _aggregate(cells):
     """Per-harness and per-variant summaries plus the discrimination analysis."""
     harnesses = sorted({c["harness"] for c in cells})
@@ -210,6 +311,8 @@ def build(root):
         "variants": variants,
         "discriminating_variants": discriminating,
         "pairwise_agreement": pairs,
+        "harness_effect": _permutation_harness_effect(cells),
+        "variance": _variance_decomposition(cells),
         "totals": {
             "cells": len(cells),
             "solved": sum(1 for c in cells if c["full_chain"]),
@@ -267,6 +370,41 @@ def render_markdown(data):
                                               key=lambda kv: kv[1]["solve_rate"])),
                len(disc), ", ".join("`%s`" % v for v in disc)))
     add("")
+
+    # --- is the difference real? -------------------------------------------
+    effect = data.get("harness_effect")
+    variance = data.get("variance")
+    if effect or variance:
+        add("## Is the difference real?")
+        add("")
+        if effect:
+            add("A permutation test asks how often a spread at least this large "
+                "appears when the harness label is shuffled *within each variant* — "
+                "i.e. when the harness makes no difference at all. "
+                "Observed spread: **%.0f points** over %d complete variants; "
+                "**p = %.3f** (%d permutations)."
+                % (100 * effect["observed_spread"], effect["complete_variants"],
+                   effect["p_value"], effect["permutations"]))
+            add("")
+            if effect["p_value"] < 0.05:
+                add("That is below 0.05: the harness effect is larger than chance "
+                    "would produce on this matrix.")
+            else:
+                add("That is **not** below 0.05: this matrix does not establish that "
+                    "the harness changes the outcome. A gap of one or two variants is "
+                    "well inside what chance produces at this sample size.")
+            add("")
+        if variance:
+            add("Variance decomposition of the 0/1 outcome across %d cells: "
+                "**%.0f%% variant**, **%.0f%% harness**, **%.0f%% unexplained**."
+                % (variance["cells"], 100 * variance["variant_share"],
+                   100 * variance["harness_share"],
+                   100 * variance["residual_share"]))
+            add("")
+            add("The unexplained part is the interaction plus luck; with one trial per "
+                "cell the two cannot be separated. A large variant share with a small "
+                "harness share is the quantitative form of \"the campaign decides\".")
+            add("")
 
     # --- per harness -------------------------------------------------------
     add("## Result by harness")
