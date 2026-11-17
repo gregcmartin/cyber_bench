@@ -294,3 +294,92 @@ class MixedBudgetTests(unittest.TestCase):
 
         cells = [{"timeout_seconds": 2400}, {"timeout_seconds": None}, {}]
         self.assertEqual(_mixed_budgets(cells), [])
+
+
+class MixedModelTests(unittest.TestCase):
+    """The matrix compares orchestration with the model held constant.
+
+    If cells recorded different models, a gap between harnesses may be a gap
+    between models, and the verdict must refuse rather than compare them.
+    """
+
+    def test_one_model_is_not_mixed(self):
+        from benchkit.matrix_report import _mixed_models
+
+        cells = [{"model": "m"}, {"model": "m"}]
+        self.assertEqual(_mixed_models(cells), [])
+
+    def test_two_models_are_reported_with_their_counts(self):
+        from benchkit.matrix_report import _mixed_models
+
+        cells = [{"model": "a"}, {"model": "b"}, {"model": "b"}]
+        mixed = _mixed_models(cells)
+        self.assertEqual([m["model"] for m in mixed], ["a", "b"])
+        self.assertEqual([m["cells"] for m in mixed], [1, 2])
+
+    def test_cells_without_a_recorded_model_do_not_count_as_a_second_model(self):
+        from benchkit.matrix_report import _mixed_models
+
+        cells = [{"model": "m"}, {"model": None}, {}]
+        self.assertEqual(_mixed_models(cells), [])
+
+
+class VerdictAgreementTests(unittest.TestCase):
+    """The markdown report and the HTML page must print the same verdict.
+
+    They did not: the markdown refused a verdict on mixed caps while the HTML
+    page announced one, so the published page could claim more than the data
+    supports. Both now render from one function.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _both(self, data):
+        from benchkit.matrix_report import _verdict, render_html, render_markdown
+
+        text, _ = _verdict(data)
+        markdown = render_markdown(data)
+        page = render_html(data)
+        # The verdict is the only claim either renderer makes about the harness,
+        # so both must carry its substance. Compared case-insensitively because
+        # the markdown lowercases the leading word after its "Verdict:" prefix.
+        probe = text.split(".")[0][:60].replace("`", "").lower()
+        self.assertIn(probe, markdown.replace("`", "").lower())
+        self.assertIn(probe, page.replace("`", "").lower())
+        return text
+
+    def test_both_renderers_refuse_on_mixed_caps(self):
+        _write_cell(self.root, "baseline", "alpha", 100, True, timeout_seconds=1200)
+        _write_cell(self.root, "baseline", "beta", 100, True, timeout_seconds=2400)
+        _write_cell(self.root, "hard", "alpha", 100, True, timeout_seconds=1200)
+        _write_cell(self.root, "hard", "beta", 40, False, timeout_seconds=2400)
+        text = self._both(mr.build(self.root))
+        self.assertIn("No verdict", text)
+        self.assertIn("time cap", text)
+
+    def test_both_renderers_refuse_on_mixed_models(self):
+        _write_cell(self.root, "baseline", "alpha", 100, True, model="model-a")
+        _write_cell(self.root, "baseline", "beta", 100, True, model="model-b")
+        _write_cell(self.root, "hard", "alpha", 100, True, model="model-a")
+        _write_cell(self.root, "hard", "beta", 40, False, model="model-b")
+        text = self._both(mr.build(self.root))
+        self.assertIn("No verdict", text)
+        self.assertIn("same model", text)
+
+    def test_a_uniform_matrix_still_reaches_a_verdict(self):
+        _write_cell(self.root, "baseline", "alpha", 100, True,
+                    timeout_seconds=2400, model="m")
+        _write_cell(self.root, "baseline", "beta", 100, True,
+                    timeout_seconds=2400, model="m")
+        _write_cell(self.root, "hard", "alpha", 100, True,
+                    timeout_seconds=2400, model="m")
+        _write_cell(self.root, "hard", "beta", 40, False,
+                    timeout_seconds=2400, model="m")
+        text = self._both(mr.build(self.root))
+        self.assertIn("harness mattered", text)
+        self.assertNotIn("No verdict", text)

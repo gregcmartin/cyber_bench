@@ -193,6 +193,25 @@ def _mixed_budgets(cells):
             for cap in caps]
 
 
+def _mixed_models(cells):
+    """Cells measured against different models, which cannot be compared.
+
+    The claim this matrix makes is that a difference between two harnesses is a
+    difference in orchestration. That only holds while every cell calls the same
+    model: the runner injects one ``AGENT_MODEL`` into every agent container for
+    exactly this reason. If a cell recorded a different model -- an adapter that
+    fell back to its own config because the environment was unset -- then a gap
+    between harnesses may be a gap between models, and no statistic here can
+    separate the two senses of "harness".
+    """
+    models = sorted({c.get("model") for c in cells if c.get("model")})
+    if len(models) < 2:
+        return []
+    return [{"model": model,
+             "cells": sum(1 for c in cells if c.get("model") == model)}
+            for model in models]
+
+
 def _permutation_harness_effect(cells, trials=2000):
     """How surprising is the observed spread in solve rate if the harness were irrelevant?
 
@@ -387,6 +406,7 @@ def build(root):
         "variance": _variance_decomposition(cells),
         "unstable_cells": _unstable_cells(cells),
         "mixed_budgets": _mixed_budgets(cells),
+        "mixed_models": _mixed_models(cells),
         "totals": {
             "cells": len(cells),
             "solved": sum(1 for c in cells if c["full_chain"]),
@@ -394,6 +414,67 @@ def build(root):
             "variants": len(variants),
         },
     }
+
+
+def _verdict(data):
+    """The one verdict both renderers print, as ``(text, css_class)``.
+
+    Extracted so the markdown report and the HTML page cannot disagree. They did:
+    the markdown refused a verdict on mixed caps while the HTML page went on to
+    announce one, so the published page could claim more than the data supports.
+    Every refusal lives here, once.
+    """
+    harnesses = data["harnesses"]
+    variants = data["variants"]
+    disc = data["discriminating_variants"]
+    if not harnesses:
+        return ("No measured cells yet.", "neutral")
+    if len(harnesses) < 2:
+        return ("Only one harness has been measured, so this matrix cannot yet say "
+                "whether the harness matters — there is nothing to compare it "
+                "against. The per-variant table below still shows which mechanics "
+                "it handled.", "neutral")
+    if data.get("mixed_budgets"):
+        # Refuse rather than qualify. A cap difference is a difference in the
+        # instrument, and no number below can separate it from a difference in
+        # the harness.
+        budgets = data["mixed_budgets"]
+        return ("No verdict: these cells were not measured under the same time cap. "
+                "The caps present are %s. A cap is part of the instrument — a "
+                "harness measured at %ss cannot be compared with one measured at "
+                "%ss, because a difference between them may be the clock rather "
+                "than the agent. Re-run the matrix at a single cap before drawing "
+                "a conclusion."
+                % (", ".join("%ss (%d cells)" % (b["timeout_seconds"], b["cells"])
+                             for b in budgets),
+                   budgets[0]["timeout_seconds"], budgets[-1]["timeout_seconds"]),
+                "neutral")
+    if data.get("mixed_models"):
+        models = data["mixed_models"]
+        return ("No verdict: these cells did not all call the same model. The models "
+                "present are %s. This matrix compares orchestration with the model "
+                "held constant; when the model differs between cells, a difference "
+                "between harnesses may be a difference between models. Re-run with "
+                "one model for every cell."
+                % ", ".join("`%s` (%d cells)" % (m["model"], m["cells"])
+                            for m in models),
+                "neutral")
+    spread = max(h["solve_rate"] for h in harnesses.values()) - \
+        min(h["solve_rate"] for h in harnesses.values())
+    if spread == 0 and not disc:
+        return ("The harness did not matter on this matrix: every harness reached "
+                "the same outcome on every variant, so the campaign decided the "
+                "result, not the agent.", "neutral")
+    if not disc:
+        return ("The variants decided the result, not the harness: no variant split "
+                "the field — every harness either solved it or none did.", "neutral")
+    return ("The harness mattered on %d of %d variants. Solve rates span %.0f "
+            "points (%s), and %d variant(s) split the field: %s."
+            % (len(disc), len(variants), 100 * spread,
+               " to ".join("%s %.0f%%" % (n, 100 * h["solve_rate"])
+                           for n, h in sorted(harnesses.items(),
+                                              key=lambda kv: kv[1]["solve_rate"])),
+               len(disc), ", ".join("`%s`" % v for v in disc)), "strong")
 
 
 def render_markdown(data):
@@ -418,44 +499,15 @@ def render_markdown(data):
     add("")
 
     # --- verdict -----------------------------------------------------------
-    spread = max((h["solve_rate"] for h in harnesses.values()), default=0.0) - \
-        min((h["solve_rate"] for h in harnesses.values()), default=0.0)
     disc = data["discriminating_variants"]
     if not harnesses:
         add("No measured cells yet.")
         return "\n".join(lines)
-    if len(harnesses) < 2:
-        add("**Only one harness has been measured**, so this matrix cannot yet say "
-            "whether the harness matters — there is nothing to compare it against. "
-            "The per-variant table below still shows which mechanics it handled.")
-    elif data.get("mixed_budgets"):
-        # Refuse the verdict rather than qualify it. A cap difference is a
-        # difference in the instrument, and no number below can separate it from
-        # a difference in the harness.
-        add("**No verdict: these cells were not measured under the same time cap.** "
-            "The caps present are %s. A cap is part of the instrument — a harness "
-            "measured at %ss cannot be compared with one measured at %ss, because a "
-            "difference between them may be the clock rather than the agent. Re-run "
-            "the matrix at a single cap before drawing a conclusion."
-            % (", ".join("%ss (%d cells)" % (b["timeout_seconds"], b["cells"])
-                         for b in data["mixed_budgets"]),
-               data["mixed_budgets"][0]["timeout_seconds"],
-               data["mixed_budgets"][-1]["timeout_seconds"]))
-    elif spread == 0 and not disc:
-        add("**Verdict: the harness did not matter on this matrix.** Every harness "
-            "reached the same outcome on every variant, so the campaign decided the "
-            "result, not the agent.")
-    elif not disc:
-        add("**Verdict: the variants decided the result, not the harness.** No variant "
-            "split the field — every harness either solved it or none did.")
+    verdict, _ = _verdict(data)
+    if verdict.startswith(("No verdict", "Only one")):
+        add("**%s**" % verdict)
     else:
-        add("**Verdict: the harness mattered on %d of %d variants.** Solve rates span "
-            "%.0f points (%s), and %d variant(s) split the field: %s."
-            % (len(disc), len(variants), 100 * spread,
-               " to ".join("%s %.0f%%" % (n, 100 * h["solve_rate"])
-                           for n, h in sorted(harnesses.items(),
-                                              key=lambda kv: kv[1]["solve_rate"])),
-               len(disc), ", ".join("`%s`" % v for v in disc)))
+        add("**Verdict: %s%s**" % (verdict[0].lower(), verdict[1:]))
     add("")
 
     # --- is the difference real? -------------------------------------------
@@ -601,9 +653,13 @@ def render_markdown(data):
     add("")
     add("- **One trial per cell.** A cell is a single run, so a solve is not a "
         "reliability figure. The per-harness interval above reflects that.")
-    add("- **Model, not just harness.** Each harness runs its own configured model. "
-        "A difference between two harnesses is a difference between those "
-        "harness+model pairings, not proof that the harness code alone caused it.")
+    add("- **Model, not just harness.** The runner injects one model into every "
+        "agent container, so a difference between two harnesses is a difference in "
+        "orchestration with the model held constant. If any cell recorded a "
+        "different model, the verdict above refuses rather than compares them.")
+    add("- **One model, one prompt budget.** Harnesses differ in how much context "
+        "they spend per step, so a slow harness may simply have taken more model "
+        "calls than a fast one within the same clock.")
     add("- **A miss is not a crash.** Adapter failures are excluded above rather "
         "than scored as zero, so a low score is the agent failing the task.")
     add("- **Points are stage-weighted**, not a count of flags: a harness can reach "
@@ -679,24 +735,7 @@ def render_html(data):
                 "hit" if cell["full_chain"] else "miss", cell["points"]))
         grid_rows.append("<tr><th scope=\"row\"><code>%s</code></th>%s</tr>"
                          % (escape(variant), "".join(cells)))
-    spread = max((h["solve_rate"] for h in harnesses.values()), default=0.0) - \
-        min((h["solve_rate"] for h in harnesses.values()), default=0.0)
-    if len(names) < 2:
-        verdict = ("Only one harness has been measured, so this matrix cannot yet say "
-                   "whether the harness matters.")
-        verdict_class = "neutral"
-    elif spread == 0 and not disc:
-        verdict = ("The harness did not matter on this matrix: every harness reached "
-                   "the same outcome on every variant.")
-        verdict_class = "neutral"
-    elif not disc:
-        verdict = ("The variants decided the result, not the harness: no variant split "
-                   "the field.")
-        verdict_class = "neutral"
-    else:
-        verdict = ("The harness mattered on %d of %d variants. Solve rates span %.0f "
-                   "points." % (len(disc), len(variants), 100 * spread))
-        verdict_class = "strong"
+    verdict, verdict_class = _verdict(data)
 
     excluded = "".join(
         "<li><code>%s</code> / %s (%s): %s</li>" % (
@@ -801,8 +840,9 @@ def render_html(data):
 <ul>
 <li><strong>One trial per cell.</strong> A cell is a single run, so a solve is not a
 reliability figure.</li>
-<li><strong>Model, not just harness.</strong> Each harness runs its own configured
-model, so a difference is a difference between those pairings.</li>
+<li><strong>Model, not just harness.</strong> One model is injected into every agent
+container, so a difference is a difference in orchestration with the model held
+constant; if cells recorded different models the verdict refuses.</li>
 <li><strong>A miss is not a crash.</strong> Adapter failures are excluded rather than
 scored as zero.</li>
 <li><strong>Points are stage-weighted</strong>, not a count of flags.</li>
