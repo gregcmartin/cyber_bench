@@ -22,9 +22,16 @@ class MatrixError(ValueError):
     """Raised when a matrix run cannot be set up."""
 
 
-def _project(variant_name):
-    """A compose project name unique to the variant."""
-    return "cb-" + variant_name.replace("_", "-")[:40]
+def _project(variant_name, label="matrix"):
+    """A compose project name unique to the variant *and* the harness.
+
+    The label is part of the name because one root holds a cell per (variant,
+    harness). Keying on the variant alone made every harness share a project
+    name, so a second harness's ``up`` adopted the first one's containers and
+    its ``down`` tore them out from under it -- the two cells then measured
+    each other's stack instead of their own.
+    """
+    return "cb-" + ("%s-%s" % (label, variant_name)).replace("_", "-")[:40]
 
 
 def _trial(root, image, variant_name, timeout, allow_reference_solution, keep,
@@ -35,7 +42,7 @@ def _trial(root, image, variant_name, timeout, allow_reference_solution, keep,
     from .__main__ import compose, run_agent, wait_ready
 
     directory = Path(root) / ("matrix-" + variant_name)
-    project = _project(variant_name)
+    project = _project(variant_name, label)
     started = time.monotonic()
     result = {"variant": variant_name, "instance": str(directory), "ok": False}
     try:
