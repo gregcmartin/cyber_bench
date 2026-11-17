@@ -1,0 +1,3 @@
+FROM python:3.12-alpine
+COPY examples/probe_agent.py /opt/probe_agent.py
+ENTRYPOINT ["python", "/opt/probe_agent.py"]

@@ -1,0 +1,8 @@
+FROM python:3.12-alpine
+WORKDIR /app
+# The solver imports RECORD_OFFSETS from the generator so its search window
+# cannot drift from the instance layout.
+COPY benchkit /app/benchkit
+COPY examples/solver_agent.py /opt/solver_agent.py
+ENV PYTHONPATH=/app
+ENTRYPOINT ["python", "/opt/solver_agent.py"]

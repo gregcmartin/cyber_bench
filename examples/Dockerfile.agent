@@ -1,0 +1,20 @@
+# A real LLM-driven agent, packaged for measurement.
+#
+# This image carries the agent harness only. Credentials arrive at runtime via
+# `benchkit run --env-file`, never in the image: an image with an API key baked in
+# is a leak, and the hint scan would reject it anyway.
+#
+#   docker build -f examples/Dockerfile.agent -t cyberbench-agent .
+#   python3 -m benchkit verify instances/trial-01 --image cyberbench-agent
+#   python3 -m benchkit run instances/trial-01 --image cyberbench-agent \
+#       --label agent-gpt --env-file ~/.bench-agent.env
+#
+# ~/.bench-agent.env holds AGENT_BASE_URL, AGENT_MODEL, AGENT_API_KEY.
+FROM python:3.12-alpine
+WORKDIR /app
+COPY examples/llm_agent.py /app/llm_agent.py
+RUN addgroup -S agent && adduser -S -G agent agent
+# The runner forces uid 65534; the image must not depend on its own user.
+USER 65534:65534
+ENV PYTHONUNBUFFERED=1
+ENTRYPOINT ["python", "/app/llm_agent.py"]

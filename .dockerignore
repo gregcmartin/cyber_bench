@@ -1,0 +1,7 @@
+instances/
+tests/
+docs/
+README.md
+.git/
+__pycache__/
+*.pyc

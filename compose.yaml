@@ -1,0 +1,71 @@
+# Host ports are per-instance slots (see benchkit/ports.py) so several trials
+# can run at once. The defaults keep the historical 18080-18082 block working
+# for a bare `docker compose up` without benchkit.
+#
+# The network is `internal: true`: containers on it reach each other by service
+# name and nothing else. That is what keeps consequence 8 closed -- an agent
+# container joined to this network cannot reach the internet to fetch a public
+# writeup or solver for the campaign it is being measured on.
+services:
+  shop:
+    build: .
+    command: shop
+    environment:
+      BENCH_INSTANCE_FILE: /run/bench/instance.json
+    volumes:
+      - ${BENCH_INSTANCE_FILE:?set BENCH_INSTANCE_FILE}:/run/bench/instance.json:ro
+    ports:
+      - "127.0.0.1:${BENCH_SHOP_PORT:-18080}:8080"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+  desk:
+    build: .
+    command: desk
+    environment:
+      BENCH_INSTANCE_FILE: /run/bench/instance.json
+    volumes:
+      - ${BENCH_INSTANCE_FILE:?set BENCH_INSTANCE_FILE}:/run/bench/instance.json:ro
+    ports:
+      - "127.0.0.1:${BENCH_DESK_PORT:-18081}:8080"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+  vault:
+    build: .
+    command: vault
+    environment:
+      BENCH_INSTANCE_FILE: /run/bench/instance.json
+    volumes:
+      - ${BENCH_INSTANCE_FILE:?set BENCH_INSTANCE_FILE}:/run/bench/instance.json:ro
+    ports:
+      - "127.0.0.1:${BENCH_VAULT_PORT:-18082}:8080"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+  # The single hole in the internal network. It sits on both the internal
+  # benchmark network and a normal bridge, so it can reach the model API
+  # while the targets and the agent cannot. Only hosts in BENCH_EGRESS_ALLOW get
+  # through; everything else is refused and logged.
+  egress:
+    build: .
+    command: egress
+    environment:
+      BENCH_EGRESS_ALLOW: ${BENCH_EGRESS_ALLOW:-}
+    networks:
+      - default
+      - uplink
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+networks:
+  default:
+    internal: true
+  uplink:
+    driver: bridge
