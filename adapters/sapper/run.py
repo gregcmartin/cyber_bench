@@ -112,13 +112,22 @@ def main():
     # that found nothing. The reserve covers that call plus the graph read.
     reserve = min(300, max(90, budget // 8))
     work_budget = max(60, budget - reserve)
-    run_sapper(["--store", str(STORE), "auto",
-                "--model", os.environ.get("AGENT_MODEL", "benchmark"),
-                "--max-steps", os.environ.get("SAPPER_MAX_STEPS", "60"),
-                "--timeout", os.environ.get("SAPPER_CALL_TIMEOUT", "300"),
-                "--minutes", str(max(1, work_budget // 60)),
-                "--templates", TEMPLATES],
-               timeout=work_budget + 60)
+    try:
+        run_sapper(["--store", str(STORE), "auto",
+                    "--model", os.environ.get("AGENT_MODEL", "benchmark"),
+                    "--max-steps", os.environ.get("SAPPER_MAX_STEPS", "60"),
+                    "--timeout", os.environ.get("SAPPER_CALL_TIMEOUT", "300"),
+                    "--minutes", str(max(1, work_budget // 60)),
+                    "--templates", TEMPLATES],
+                   timeout=work_budget + 60)
+    except subprocess.TimeoutExpired:
+        # The work clock ran out with `auto` still going. That is a result about
+        # the harness's pacing, not a reason to discard what it already found:
+        # the graph is on disk, so harvest it and submit. Letting this propagate
+        # would leave no submission at all, which scores the same as a trial that
+        # found nothing and hides the difference between "slow" and "empty".
+        log("sapper auto exceeded its %ds work budget; harvesting what it stored"
+            % work_budget)
 
     flags = flags_from_graph()
     log("harvested %d flag(s) from the graph" % len(flags))

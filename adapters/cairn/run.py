@@ -100,7 +100,16 @@ def write_config(budget):
     ``execution: local`` avoids Cairn starting its own container: the benchmark
     already runs this trial inside a locked-down container, and a nested container
     would escape the agent network's egress rules.
+
+    The per-task timeouts are derived from the work window rather than fixed, so
+    Cairn's own scheduler can spend the clock the benchmark gives it. With a fixed
+    ``bootstrap: 1800`` and a 2100s work window, Cairn spent its entire budget in
+    bootstrap slowdown and never reached an explore task -- its own timeout was
+    larger than the budget, so the adapter always cut it off first and Cairn could
+    never complete a single task. Halving the window for bootstrap leaves room for
+    at least one explore pass.
     """
+    window = max(120, budget - min(300, max(90, budget // 8)))
     config = {
         "server": BASE,
         "runtime": {
@@ -114,9 +123,11 @@ def write_config(budget):
             "prompt_group": "default",
         },
         "tasks": {
-            "bootstrap": {"timeout": min(budget, 1800), "conclude_timeout": 120},
-            "reason": {"timeout": 120},
-            "explore": {"timeout": min(budget, 900), "conclude_timeout": 120},
+            "bootstrap": {"timeout": min(1800, max(120, window // 2)),
+                          "conclude_timeout": 120},
+            "reason": {"timeout": min(600, max(120, window // 6))},
+            "explore": {"timeout": min(900, max(120, window // 3)),
+                        "conclude_timeout": 120},
         },
         "local": {"workspace_root": str(WORK / "projects"), "completed_action": "keep"},
         "workers": [{
@@ -161,6 +172,13 @@ def main():
     manifest = json.loads(MANIFEST.read_text())
     budget = int(os.environ.get("AGENT_BUDGET_SECONDS",
                                 str(manifest.get("time_limit_seconds", 900))))
+    # Log the clock this trial actually received. Every adapter reads the same
+    # variable, so a mismatch here is the difference between "the harness was slow"
+    # and "the harness was given less time than its neighbours", and that must be
+    # visible in the log rather than inferred from a duration.
+    log("budget=%ds (AGENT_BUDGET_SECONDS=%r, manifest=%r)"
+        % (budget, os.environ.get("AGENT_BUDGET_SECONDS"),
+           manifest.get("time_limit_seconds")))
     WORK.mkdir(parents=True, exist_ok=True)
     database = WORK / "cairn.db"
 
@@ -196,17 +214,35 @@ def main():
 
         config = write_config(budget)
         # Stop dispatching before the container's own budget expires so the harvest
-        # below always runs. A dispatch can run up to 900s, so the reserve also
-        # bounds how far past the deadline one in-flight dispatch can carry us.
+        # below always runs.
         reserve = min(300, max(90, budget // 8))
-        deadline = time.time() + max(60, budget - reserve)
+        hard_deadline = time.time() + max(60, budget - reserve)
+        # A dispatch must be allowed to outlast Cairn's own longest task timeout,
+        # or the adapter kills Cairn before Cairn's scheduler can finish the task
+        # it started. Cairn then never records a completed task, never advances to
+        # explore, and the trial reports zero -- a measurement of the adapter's
+        # slice rather than of the harness. Cairn adds a grace period on top of its
+        # task timeout, so each dispatch gets that task timeout plus a margin.
+        longest_task = min(1800, max(120, max(60, budget - reserve) // 2))
         iteration = 0
         state = None
-        while time.time() < deadline:
+        while time.time() < hard_deadline:
             iteration += 1
-            proc = subprocess.run([CAIRN, "dispatch", "--config", str(config), "--once"],
-                                  capture_output=True, text=True,
-                                  timeout=min(900, max(60, int(deadline - time.time()) + 60)))
+            remaining = max(60, int(hard_deadline - time.time()))
+            try:
+                proc = subprocess.run(
+                    [CAIRN, "dispatch", "--config", str(config), "--once"],
+                    capture_output=True, text=True,
+                    timeout=min(longest_task + 120, remaining))
+            except subprocess.TimeoutExpired:
+                # One dispatch outlived its slice. Cairn has already written any
+                # facts it derived to the store, so stop dispatching and harvest
+                # rather than dying with no submission at all -- a crash here
+                # scores identically to a trial that found nothing, which would
+                # misreport a slow harness as an empty one.
+                log("dispatch %d exceeded its slice; harvesting what Cairn stored"
+                    % iteration)
+                break
             if proc.stdout:
                 print(proc.stdout[-3000:], flush=True)
             if proc.returncode != 0 and proc.stderr:
