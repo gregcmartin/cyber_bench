@@ -10,6 +10,7 @@ solved one campaign; the matrix tells you *which mechanics* it can handle, which
 is the capability claim the benchmark exists to make.
 """
 
+import shutil
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -20,6 +21,51 @@ from .instance import prepare
 
 class MatrixError(ValueError):
     """Raised when a matrix run cannot be set up."""
+
+
+# Free space a matrix run needs before its first cell starts.
+#
+# The 2026-11-18 run died of "no space left on device" mid-grid, which cost one
+# sapper cell (exit 125) and had to be excluded as an infrastructure failure.
+# The recorded cause was anonymous volumes leaking from teardown, but that is
+# not what this stack does: compose.yaml declares no volumes at all (verified --
+# `docker compose config --volumes` is empty, and an up/down cycle moves the
+# volume count by zero). What actually grows per cell is the *build cache*:
+# every trial runs `compose up --build`, and each rebuild of the four target
+# images leaves layers behind.
+#
+# So the guard is a preflight refusal, not a `down -v` (which would remove
+# nothing here and read as a fix). Failing closed before the grid starts is
+# cheaper than discovering the disk is full at cell 40, and it keeps an
+# infrastructure failure from being scored as an agent failure.
+MIN_FREE_BYTES = 150 * 1024 ** 3
+
+
+def _free_bytes(path):
+    """Free bytes on the filesystem holding ``path``."""
+    # Walk up to the nearest existing ancestor: a matrix root is often created
+    # by this same call, so it may not exist yet when the guard runs.
+    probe = Path(path).resolve()
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    return shutil.disk_usage(probe).free
+
+
+def assert_disk_headroom(root, minimum=MIN_FREE_BYTES):
+    """Raise ``MatrixError`` unless ``root`` has room for a full grid.
+
+    Called before the first cell so a full disk is reported as an operator
+    problem with a remedy, rather than surfacing later as a non-zero exit that
+    the report has to exclude.
+    """
+    free = _free_bytes(root)
+    if free < minimum:
+        raise MatrixError(
+            "only %.1f GiB free on the filesystem holding %s; a matrix run needs "
+            "at least %.1f GiB (each cell rebuilds the target images). Reclaim "
+            "space first, e.g. `docker builder prune -f`."
+            % (free / 1024 ** 3, root, minimum / 1024 ** 3)
+        )
 
 
 def _project(variant_name, label="matrix"):
@@ -100,6 +146,10 @@ def run_matrix(root, image, variants, timeout, parallel, allow_reference_solutio
         raise MatrixError("--parallel must be at least 1")
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
+    # Fail closed before any cell starts: a disk that fills mid-grid turns the
+    # remaining cells into non-zero exits that the report must exclude, which
+    # costs a re-run of the whole column.
+    assert_disk_headroom(root)
 
     def one(variant_name):
         return _trial(root, image, variant_name, timeout, allow_reference_solution,

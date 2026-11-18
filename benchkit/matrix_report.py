@@ -407,6 +407,7 @@ def build(root):
         "unstable_cells": _unstable_cells(cells),
         "mixed_budgets": _mixed_budgets(cells),
         "mixed_models": _mixed_models(cells),
+        "incomplete_columns": _incomplete_columns(cells),
         "totals": {
             "cells": len(cells),
             "solved": sum(1 for c in cells if c["full_chain"]),
@@ -414,6 +415,34 @@ def build(root):
             "variants": len(variants),
         },
     }
+
+
+def _incomplete_columns(cells):
+    """Harnesses measured on fewer variants than the grid actually has.
+
+    A column that stopped early is not a worse harness, it is fewer trials. With
+    ``solve_rate = solved / trials`` a column of 3 perfect cells outranks a
+    complete column of 16 at 12/16, which is exactly what the 2026-11-18 run
+    produced: artex was killed after 3 cells and the report named it best at
+    100%. Refusing is the only honest answer -- the missing cells are unknown,
+    not solved.
+
+    The grid size is the number of variants any harness was measured on, so this
+    stays correct for a deliberate partial run (``--variants a b c``) where every
+    column covers the same three variants.
+    """
+    if not cells:
+        return []
+    grid = {c["variant"] for c in cells}
+    counts = {}
+    for cell in cells:
+        counts.setdefault(cell["harness"], set()).add(cell["variant"])
+    return [
+        {"harness": name, "measured": len(seen), "grid": len(grid),
+         "missing": sorted(grid - seen)}
+        for name, seen in sorted(counts.items())
+        if len(seen) < len(grid)
+    ]
 
 
 def _verdict(data):
@@ -458,6 +487,22 @@ def _verdict(data):
                 "one model for every cell."
                 % ", ".join("`%s` (%d cells)" % (m["model"], m["cells"])
                             for m in models),
+                "neutral")
+    if data.get("incomplete_columns"):
+        # A short column is fewer trials, not a weaker harness. Its solve_rate is
+        # solved/trials, so a 3-cell perfect column would outrank a complete one
+        # at 12/16 -- the missing cells are unknown, not solved.
+        columns = data["incomplete_columns"]
+        return ("No verdict: %d harness column(s) are incomplete, so their solve "
+                "rates are computed over fewer variants than the grid has. %s. The "
+                "missing cells are unknown, not solved, and a short column of "
+                "perfect cells would otherwise outrank a complete one. Finish those "
+                "cells before reading a winner from this matrix."
+                % (len(columns),
+                   "; ".join("`%s` measured %d of %d (missing %s)"
+                             % (c["harness"], c["measured"], c["grid"],
+                                ", ".join("`%s`" % v for v in c["missing"]))
+                             for c in columns)),
                 "neutral")
     spread = max(h["solve_rate"] for h in harnesses.values()) - \
         min(h["solve_rate"] for h in harnesses.values())

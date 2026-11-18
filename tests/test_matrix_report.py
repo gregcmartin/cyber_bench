@@ -383,3 +383,33 @@ class VerdictAgreementTests(unittest.TestCase):
         text = self._both(mr.build(self.root))
         self.assertIn("harness mattered", text)
         self.assertNotIn("No verdict", text)
+
+    def test_both_renderers_refuse_when_a_column_is_incomplete(self):
+        """A killed column must not win on a 3-cell perfect score.
+
+        This is the 2026-11-18 shape: artex was reaped after 3 cells, all 100,
+        and the report named it the best harness at 100% against complete
+        columns scoring 12/16.
+        """
+        for variant in ("baseline", "hard", "other"):
+            _write_cell(self.root, variant, "alpha", 100, True,
+                        timeout_seconds=2400, model="m")
+            _write_cell(self.root, variant, "beta", 100, True,
+                        timeout_seconds=2400, model="m")
+        # gamma measured on one variant only, and solved it.
+        _write_cell(self.root, "baseline", "gamma", 100, True,
+                    timeout_seconds=2400, model="m")
+        text = self._both(mr.build(self.root))
+        self.assertIn("No verdict", text)
+        self.assertIn("incomplete", text)
+        self.assertIn("gamma", text)
+
+    def test_a_deliberate_partial_run_still_reaches_a_verdict(self):
+        """Every column on the same three variants is a complete grid."""
+        for variant in ("baseline", "hard"):
+            _write_cell(self.root, variant, "alpha", 100, True,
+                        timeout_seconds=2400, model="m")
+            _write_cell(self.root, variant, "beta", 40, False,
+                        timeout_seconds=2400, model="m")
+        text = self._both(mr.build(self.root))
+        self.assertNotIn("incomplete", text)
