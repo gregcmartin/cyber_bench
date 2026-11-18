@@ -39,12 +39,27 @@ ALL_VARIANTS=(
   ssrf-key-fetch chained-hard
 )
 
-# A cell counts as done only when it has a report.json. A submission without a
-# report is not a score: the process was killed before scoring, so the cell must
-# be re-run rather than scored by hand.
+# A cell counts as done only when it has a *valid* report. A submission without a
+# report is not a score (the process was killed before scoring), and neither is a
+# report from an infrastructure failure: sapper/chained-hard left behind an
+# exit_code 125 report during the Nov 18 disk-full event, and a plain
+# "report.json exists" test skipped it as complete, leaving the bad cell in the
+# grid. This mirrors the report's own exclusion rule.
 has_report() {
   local variant="$1" harness="$2"
-  [ -f "$ROOT/matrix-$variant/runs/$harness/report.json" ]
+  local report="$ROOT/matrix-$variant/runs/$harness/report.json"
+  [ -f "$report" ] || return 1
+  python3 - "$report" <<'PY'
+import json, sys
+try:
+    report = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    sys.exit(1)
+if report.get("exit_code") not in (0, None):
+    sys.exit(1)
+if report.get("timed_out"):
+    sys.exit(1)
+PY
 }
 
 run_column() {
