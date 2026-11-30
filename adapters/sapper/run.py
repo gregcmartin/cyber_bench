@@ -149,13 +149,25 @@ def main():
     match = re.search(r"explored=(\d+)", auto_stdout)
     if match:
         explored = int(match.group(1))
+    # A reason step fails in two shapes, and both mean the model never answered:
+    #   * "claude dispatch timed out after Ns" -- the call was too slow;
+    #   * "claude exited N: ..."                -- the worker CLI failed outright
+    #     (no AGENT_BASE_URL/AGENT_MODEL, unreachable endpoint, bad key).
+    # Counting only the timeout shape scored the second as a capability zero: an
+    # end-to-end run with no model configured logged "reason failed (4): claude
+    # exited 1" four times and still submitted dispatch_failed=false, so an
+    # infrastructure zero would have been reported as the harness finding nothing.
+    # Every "reason failed" line is a dispatch failure; `reason_engaged` below is
+    # what keeps an engaged run from being excluded.
+    reason_failures = len(re.findall(r"\[auto\] step \d+: reason failed", auto_stdout))
     dispatch_timeouts = auto_stdout.count("dispatch timed out")
     reason_engaged = ("proposed intents" in auto_stdout
                       or "commander returned" in auto_stdout)
     meta = {"end_reason": end_reason, "engagement": explored,
             "reason_engaged": reason_engaged,
+            "reason_failures": reason_failures,
             "dispatch_timeouts": dispatch_timeouts,
-            "dispatch_failed": dispatch_timeouts > 0 and explored == 0
+            "dispatch_failed": reason_failures > 0 and explored == 0
                                and not reason_engaged}
 
     flags = flags_from_graph()

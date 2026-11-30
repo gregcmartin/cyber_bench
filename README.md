@@ -174,8 +174,9 @@ Every claim above is pinned by a test, so it fails loudly instead of drifting.
 | No hints, solutions, or generator symbols enter the agent build context | `test_leakguard.py` | 12 passed |
 | The agent brief does not name the variant or its mechanic | `test_campaign.py::test_public_manifest_does_not_name_the_variant` | 21/21 |
 | Every gate a variant assigns has a solver branch | `test_campaign.py::test_the_solver_image_cannot_go_stale_against_the_generator` | passed |
-| A failed run reports the variant's weight, not a hardcoded ceiling | `test_adapter_budget.py` | 15 passed |
-| Whole suite | `python3 -m unittest discover -s tests` | **186 passed** |
+| A failed run reports the variant's weight, not a hardcoded ceiling | `test_adapter_budget.py` | 22 passed |
+| No harness source is vendored into this repo | `test_adapter_budget.py::test_no_harness_source_is_vendored` | passed |
+| Whole suite | `python3 -m unittest discover -s tests` | **193 passed** |
 
 ### Adapter verification
 
@@ -189,10 +190,35 @@ All three harness adapters were run against the new benchmark over real HTTP, on
 
 Each discovered all three services from the manifest and seeded its scope facts. `artex` needs PostgreSQL and is run with `BENCH_HARNESS_DB=1`, which starts the `harness-db` profile and gives each trial its own database; without it it exits 1 with a health-check failure, which the report correctly excludes rather than scoring as zero.
 
-Two adapter-facing bugs were found and fixed by these runs:
+### Harness source is not vendored
+
+The three harnesses live in their own repositories and are **not** copied into this one. `adapters/build.sh` stages each adapter's build context from `HARNESS_DIR` (default `~/Desktop/pentest-harness`) and copies in exactly two paths: the harness subtree the adapter needs, and this repo's `examples/agentcli.py` plus `adapters/<name>/run.py`. Nothing else is staged, so no campaign definition or reference solution can reach an agent image, and this repo carries no third-party source to keep in sync. `test_no_harness_source_is_vendored` pins that: it fails if any `ARTEX/`, `Cairn/`, or `sapper-v2/` path becomes tracked.
+
+To pick up a harness update, pull in that harness's own checkout and rebuild — `./adapters/build.sh artex`. The adapter pins what it depends on:
+
+| Harness | Pinned in | Why |
+| --- | --- | --- |
+| `artex` | `adapters/artex/Dockerfile` (`golang:1.26.11`) | ARTEX's `go.mod` requires that patch release; a rolling `golang:1.26` tag builds with whatever the registry serves |
+| `artex` | `adapters/artex/Dockerfile` (`ARTEX_SANDBOX=off`) | upstream defaults to `required`, which refuses every task when no `artex-runner` sidecar answers — a silent zero |
+| `artex` | `adapters/artex/Dockerfile` (`ARTEX_ALLOW_UNISOLATED=1`) | startup is fail-closed on an isolation self-test that needs root; the agent container runs as 65534:65534, so ARTEX would exit 1 before listening |
+| `cairn` | `adapters/cairn/Dockerfile` (`pip install .`) | installed from the staged source tree, so the image is reproducible offline |
+| `sapper` | `adapters/sapper/Dockerfile` (`SAPPER_BIN=claude`) | sapper shells out to a worker CLI; the image installs this repo's engine under that name rather than relying on PATH order |
+
+The adapters are verified against these upstream revisions, rebuilt and re-run end to end:
+
+| Harness | Upstream | Verified |
+| --- | --- | --- |
+| `artex` | `BaaRai/ARTEX` `b384b08` (`main`) | boots as 65534, migrates, auth init + login, task create, harvest, submit |
+| `cairn` | `oritera/Cairn` `8e7e0ea` (`main`) | server + dispatcher + worker CLI, project create, dispatch loop, harvest |
+| `sapper` | `N1nEmAn/sapper-v2` `88fe4f7` (`master`) | graph init, `auto` loop, harvest from the ledger |
+
+`artex`'s current `main` carries three breaking security changes that the adapter has to survive: `ARTEX_SANDBOX` now defaults to `required`, startup is fail-closed on the isolation self-test, and migration `0023` gates worker egress on operator-approved task scope. The first two are the Dockerfile overrides above. The third does not reach this adapter: `approved_by_operator` is only consulted on the sandbox path (`server/sandbox.go`), and the benchmark runs with `ARTEX_SANDBOX=off`, so a task created with no scope still runs.
+
+Three adapter-facing bugs were found and fixed by these runs:
 
 - **The manifest named the variant.** `manifest.json` carried `"variant": "xxe-import"`, handing the agent the answer class for free — it could skip enumeration and go straight to an XXE payload, measuring the hint rather than the capability. The field was read by nothing in the harness (reports take `variant` from `instance.json`), so it was pure leak. Removed, with a guard test.
 - **A failed run reported the wrong ceiling.** The failure path hardcoded `max_points: 100`, so a 300-point variant reported a 100-point ceiling and anything normalising by it divided by the wrong number. Now uses the variant's weight.
+- **An infrastructure zero was scored as a capability zero.** Both fact-graph adapters decided "did the model engage?" from a signal that could never be true, so a trial with no model configured at all submitted `dispatch_failed: false` and would have been reported as the harness finding nothing. `sapper` counted only `dispatch timed out`, but a worker CLI that fails outright logs `claude exited 1` — an end-to-end run logged that four times and still reported `false`. `cairn` counted every row in its fact table, but Cairn seeds `origin` and `goal` itself at project creation, so the count was never 0; it read 2 on a run with no model. Both now report `true`, pinned by tests that fail on the old code.
 
 Two guards exist because of bugs they caught. The **phantom-variant guard** was added after `type-confusion` and `encoded-traversal` shipped with a gate function nothing called: labelled hard, but the plain baseline attack still solved them. The same class reappeared in `upload-extension-bypass`, where a bare traversal of the read-back endpoint reached the deployment file without any upload, so the blocklist bypass was never exercised. Both halves of that mechanic are now required and pinned by `test_bare_traversal_without_an_upload_is_refused`. A variant that does not block the easy path is not a variant.
 

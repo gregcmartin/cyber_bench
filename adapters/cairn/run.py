@@ -144,13 +144,18 @@ def write_config(budget):
 
 
 def harvest(database):
-    """Collect flags from the fact store, plus the total fact count.
+    """Collect flags from the fact store, plus the count of model-derived facts.
 
     Cairn keeps facts in SQLite as ``facts.description``; reading the DB directly is
     more stable than parsing CLI output, and it cannot credit a flag the harness
-    never stored. The total fact count is the engagement signal: a store with zero
-    facts means the dispatcher never recorded any model-derived output, which the
-    scorer treats as a dispatch failure rather than a capability zero.
+    never stored.
+
+    The engagement signal is the count of facts the *dispatcher* derived, which is
+    why the two facts Cairn seeds itself are excluded. ``POST /projects`` writes
+    ``origin`` and ``goal`` (server/routers/projects.py:88-93) before any worker
+    runs, so a raw ``COUNT(*)`` is never 0: it read 2 on a run with no model
+    configured at all, which made ``dispatch_failed`` permanently false and scored
+    an infrastructure zero as a capability result.
     """
     if not database.is_file():
         log("no fact store at %s" % database)
@@ -159,7 +164,9 @@ def harvest(database):
     total = 0
     connection = sqlite3.connect(str(database))
     try:
-        total = connection.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
+        total = connection.execute(
+            "SELECT COUNT(*) FROM facts WHERE id NOT IN ('origin', 'goal')"
+        ).fetchone()[0]
         for (description,) in connection.execute(
                 "SELECT description FROM facts WHERE description IS NOT NULL"):
             for flag in FLAG_RE.findall(str(description)):

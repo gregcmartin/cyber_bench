@@ -11,6 +11,7 @@ reintroduce and hard to notice.
 """
 
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -194,6 +195,38 @@ class DispatchFailureSignalTests(unittest.TestCase):
                       "sapper flags dispatch failure from explored==0 alone, which "
                       "mislabels an engaged capability zero as infrastructure")
 
+    def test_sapper_counts_a_failed_worker_cli_not_only_a_timeout(self):
+        """A worker CLI that exits non-zero is a dispatch failure too.
+
+        sapper reports a dead model in two shapes: ``claude dispatch timed out
+        after Ns`` and ``claude exited N: ...`` (no AGENT_BASE_URL/AGENT_MODEL,
+        unreachable endpoint, bad key). Counting only the timeout shape scored the
+        second as a capability zero: an end-to-end run with no model configured
+        logged ``reason failed (4): claude exited 1`` four times and still
+        submitted ``dispatch_failed=false``.
+        """
+        source = _source("sapper")
+        self.assertIn("reason_failures", source,
+                      "sapper does not count failed reason steps, so a worker CLI "
+                      "that exits non-zero is scored as a capability zero")
+        self.assertNotIn(
+            'dispatch_failed": dispatch_timeouts > 0', source,
+            "sapper still derives dispatch_failed from timeouts alone, so a worker "
+            "CLI that exits non-zero is scored as a capability zero")
+
+    def test_cairn_excludes_the_facts_it_seeds_from_the_engagement_signal(self):
+        """Cairn seeds ``origin`` and ``goal`` itself, so COUNT(*) is never 0.
+
+        ``POST /projects`` writes both facts before any worker runs
+        (server/routers/projects.py:88-93). A raw count therefore read 2 on a run
+        with no model configured at all, making ``dispatch_failed`` permanently
+        false -- an infrastructure zero reported as the harness finding nothing.
+        """
+        source = _source("cairn")
+        self.assertIn("'origin', 'goal'", source,
+                      "cairn counts the facts it seeds itself as engagement, so "
+                      "dispatch_failed can never be true")
+
     def test_the_runner_carries_adapter_meta_into_the_report(self):
         source = (Path(__file__).resolve().parents[1]
                   / "benchkit" / "__main__.py").read_text()
@@ -224,6 +257,87 @@ class DispatchFailureSignalTests(unittest.TestCase):
                   / "benchkit" / "matrix_report.py").read_text()
         self.assertIn('meta.get("dispatch_failed")', source,
                       "the scorer does not exclude dispatch-failure cells")
+
+
+class ArtexUpstreamDefaultTests(unittest.TestCase):
+    """ARTEX's defaults must be overridden, or every trial scores zero.
+
+    Both failures are silent in the report: the trial produces a submission with
+    no flags and exit 0, which is scored exactly like an agent that engaged and
+    found nothing. They are pinned on the Dockerfile because that is the only
+    place the override lives -- there is no benchkit code path to assert on.
+    """
+
+    def _dockerfile(self):
+        return (ADAPTERS / "artex" / "Dockerfile").read_text()
+
+    def test_the_sandbox_default_is_overridden(self):
+        """ARTEX_SANDBOX defaults to "required": no runner, every task refused.
+
+        Upstream refuses to start a task unless an artex-runner sidecar answers,
+        and the benchmark has none. The server still boots and /api/health still
+        returns ok, so the trial looks healthy right up to the zero.
+        """
+        self.assertIn("ARTEX_SANDBOX=off", self._dockerfile(),
+                      "the image leaves ARTEX_SANDBOX at its 'required' default, so "
+                      "every task is refused for a missing runner and scores zero")
+
+    def test_the_isolation_self_test_is_explicitly_opted_out(self):
+        """Startup is fail-closed on the isolation self-test.
+
+        The self-test needs the server to run as root and drop agent processes to
+        a separate uid. benchkit runs the agent container as 65534:65534, so the
+        drop cannot be applied and the server exits 1 before it listens -- no
+        submission at all. The opt-out is upstream's documented development
+        escape; the container is already the isolation boundary here.
+        """
+        self.assertIn("ARTEX_ALLOW_UNISOLATED=1", self._dockerfile(),
+                      "the image does not opt out of the fail-closed isolation "
+                      "self-test, so ARTEX exits 1 before listening as a non-root user")
+
+    def test_the_go_toolchain_tracks_the_harness_go_directive(self):
+        """A rolling golang:1.26 tag is not enough: go.mod pins a patch release.
+
+        ARTEX's go.mod says `go 1.26.11`. Building with a tag that resolves to an
+        older patch fails outright, and one that resolves to a newer patch builds
+        something upstream never tested.
+        """
+        dockerfile = self._dockerfile()
+        match = re.search(r"FROM golang:(\d+\.\d+\.\d+)", dockerfile)
+        self.assertIsNotNone(match, "the build stage does not pin a golang patch release")
+        self.assertGreaterEqual(int(match.group(1).split(".")[2]), 11,
+                                "the golang tag predates the go.mod requirement")
+
+
+class HarnessSourceIsNotVendoredTests(unittest.TestCase):
+    """The harnesses are third-party repos; their source must not land here.
+
+    ``adapters/build.sh`` stages each build context from ``HARNESS_DIR``, so the
+    adapters work without a copy in this repo. Vendoring would mean carrying
+    someone else's source, licensing, and update cadence -- and a stale copy is
+    invisible, because the image builds from whatever is checked in.
+    """
+
+    REPO = Path(__file__).resolve().parents[1]
+    HARNESS_DIRS = ("ARTEX", "Cairn", "sapper-v2", "antifox")
+
+    def test_no_harness_source_is_vendored(self):
+        tracked = subprocess.run(
+            ["git", "ls-files"], cwd=self.REPO,
+            capture_output=True, text=True, check=True).stdout.splitlines()
+        vendored = [p for p in tracked if p.split("/")[0] in self.HARNESS_DIRS]
+        self.assertEqual(
+            vendored, [],
+            "harness source is tracked in this repo; the adapters stage it from "
+            "HARNESS_DIR instead, so these files are a stale duplicate: %s"
+            % ", ".join(vendored[:5]))
+
+    def test_the_build_stages_from_an_external_harness_dir(self):
+        """The guard above is only meaningful if the build really reads elsewhere."""
+        build = (self.REPO / "adapters" / "build.sh").read_text()
+        self.assertIn("HARNESS_DIR", build,
+                      "adapters/build.sh no longer stages from HARNESS_DIR, so the "
+                      "harnesses must be coming from somewhere inside this repo")
 
 
 if __name__ == "__main__":
