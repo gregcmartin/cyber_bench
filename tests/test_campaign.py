@@ -133,6 +133,29 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(complete["points"], 100)
         self.assertTrue(complete["full_chain"])
 
+    def test_hard_variant_scores_on_the_tsecbench_scale(self):
+        """A hard variant is worth 500, not 100, and keeps stage proportions.
+
+        The baseline is an easy variant, so its max stays 100 -- which is what
+        keeps historical baseline scores comparable. A hard chain must scale to
+        TSecBench's 500 so the two scales are not silently mixed.
+        """
+        hard = next(v for v in VARIANTS if v["difficulty"] == "hard")
+        directory = self.directory / "hard"
+        prepare(directory, seed=4242, variant=hard["name"])
+        private = json.loads((directory / "instance.json").read_text())
+        submission = directory / "submission.json"
+        submission.write_text(json.dumps({"flags": [private["flags"]["record"]]}))
+        partial = score(directory, submission)
+        self.assertEqual(partial["max_points"], 500)
+        self.assertEqual(partial["difficulty"], "hard")
+        # record is 25% of the chain, so a hard partial is 125.
+        self.assertEqual(partial["points"], 125)
+        submission.write_text(json.dumps({"flags": list(private["flags"].values())}))
+        complete = score(directory, submission)
+        self.assertEqual(complete["points"], 500)
+        self.assertTrue(complete["full_chain"])
+
     def test_reference_solver_completes_chain(self):
         """The positive control must solve the campaign from the public brief alone.
 

@@ -46,6 +46,24 @@ class MatrixReportTests(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
+    def test_mixed_variant_weights_are_normalised(self):
+        """A raw mean over 100/300/500-point variants mixes scales.
+
+        Two harnesses each solve one variant fully, but one solved the easy
+        variant and the other the hard one. Raw mean points would call the hard
+        solver the winner by 5x; normalised, both are 100% and the report must
+        not manufacture a capability gap from the weight difference.
+        """
+        _write_cell(self.root, "baseline", "alpha", 100, True)
+        _write_cell(self.root, "chained-hard", "beta", 500, True,
+                    max_points=500)
+        data = mr.build(self.root)
+        by_harness = data["harnesses"]
+        self.assertEqual(by_harness["alpha"]["mean_points_pct"], 100.0)
+        self.assertEqual(by_harness["beta"]["mean_points_pct"], 100.0)
+        self.assertEqual(by_harness["alpha"]["mean_points"], 100.0)
+        self.assertEqual(by_harness["beta"]["mean_points"], 500.0)
+
     def test_identical_harnesses_report_that_the_harness_did_not_matter(self):
         # Every harness solves everything: the campaign decided the result, and
         # the report must say so rather than invent a ranking.

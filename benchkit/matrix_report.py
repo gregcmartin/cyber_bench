@@ -235,8 +235,8 @@ def _permutation_harness_effect(cells, trials=2000):
     shuffling which harness solved each variant reproduces the sampling
     distribution of the spread.
 
-    Reported as a p-value because n is small. Four harnesses over sixteen
-    variants is 64 cells but only 16 independent comparisons, and a gap of one
+    Reported as a p-value because n is small. Four harnesses over twenty-one
+    variants is 84 cells but only 21 independent comparisons, and a gap of one
     or two variants is well inside what chance produces.
     """
     harnesses = sorted({c["harness"] for c in cells})
@@ -353,6 +353,13 @@ def _aggregate(cells):
             "solve_rate_ci": [round(low, 3), round(high, 3)],
             "mean_points": round(sum(c["points"] for c in items) / len(items), 2)
                            if items else 0.0,
+            # Variants carry different TSecBench weights (100/300/500), so a raw
+            # mean points figure mixes scales. This is the same average normalised
+            # per cell, which is the honest number when a harness might have
+            # solved only easy variants.
+            "mean_points_pct": round(
+                sum(100.0 * c["points"] / (c["max_points"] or 100) for c in items)
+                / len(items), 2) if items else 0.0,
             "median_duration_seconds": durations[len(durations) // 2] if durations else None,
             "timeouts": sum(1 for c in items if c["timed_out"]),
             "model": items[0]["model"] if items else None,
