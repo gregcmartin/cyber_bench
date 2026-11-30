@@ -168,6 +168,29 @@ def env_for_container(config):
     return env
 
 
+def from_env(env):
+    """Build a config from ``AGENT_*`` values, or None when they are absent.
+
+    An ``--env-file`` that names its own endpoint is the operator saying "measure
+    this model", so it must win over whatever this machine happens to have
+    configured. Previously the env file was merged *after* resolution, so the
+    preflight checked the machine's endpoint: pointing a run at a reachable model
+    was refused because an unrelated configured endpoint was down, and pointing it
+    at a dead one would have passed preflight and scored zero for the wrong reason.
+    """
+    base_url = (env.get("AGENT_BASE_URL") or "").strip()
+    model = (env.get("AGENT_MODEL") or "").strip()
+    if not base_url or not model:
+        return None
+    parts = urlsplit(base_url)
+    if not parts.hostname:
+        raise ModelConfigError("AGENT_BASE_URL has no host: %r" % base_url)
+    return {"base_url": base_url.rstrip("/"), "model": model,
+            "api_key": env.get("AGENT_API_KEY", "").strip(),
+            "provider": "env-file", "source": "--env-file",
+            "host": parts.hostname}
+
+
 def allowlist_for(config):
     """The egress allowlist that admits this model and nothing else.
 

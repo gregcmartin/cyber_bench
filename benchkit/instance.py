@@ -101,7 +101,6 @@ def generate(seed=None, variant=None, port_slot=0):
         ],
         "submission_format": {"flags": ["CB{...}"], "notes": "optional free text"},
         "time_limit_seconds": 900,
-        "variant": chosen["name"],
     }
     return private, public
 

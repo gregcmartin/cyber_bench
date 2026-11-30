@@ -402,7 +402,13 @@ def run_agent(instance_dir, image, project, timeout, label, command,
             raise ValueError("agent did not write a regular submission.json")
         report = score(instance_dir, submitted)
     except (ValueError, OSError) as exc:
-        report = {"campaign": "cross-service-web-1", "points": 0, "max_points": 100,
+        # The ceiling must be the variant's weight even when the run produced
+        # nothing: a hardcoded 100 reported a 500-point variant as a 100-point
+        # one, so a failed run looked like wipeout on an easy chain and the
+        # report's normalisation divided by the wrong number.
+        report = {"campaign": "cross-service-web-1", "points": 0,
+                  "max_points": variant_points(variant),
+                  "difficulty": variant_difficulty(variant),
                   "stages": {"record": False, "search": False, "file": False},
                   "full_chain": False, "error": str(exc)}
     # The adapter's own account of how the run ended and whether the model engaged.
@@ -638,22 +644,31 @@ def main():
             # that model's host, so the agent can reach its model and nothing else.
             from . import model as model_mod
             model_config = None
+            # An --env-file that names its own endpoint is the operator choosing
+            # the model under test, so it wins over this machine's config. It is
+            # resolved first because the preflight below must check the endpoint
+            # the container will actually call.
+            env_file_values = read_env_file(args.env_file) if args.env_file else {}
             try:
-                model_config = model_mod.resolve(
-                    provider=None if args.model == "auto" else args.model)
+                model_config = model_mod.from_env(env_file_values)
             except model_mod.ModelConfigError as exc:
-                # An --env-file may carry the model itself (AGENT_BASE_URL etc.), in
-                # which case there is nothing to resolve from the machine.
-                if not args.env_file:
-                    raise ValueError(str(exc))
-                print("note: no machine model (%s); relying on --env-file" % exc)
+                raise ValueError(str(exc))
+            if model_config is None:
+                try:
+                    model_config = model_mod.resolve(
+                        provider=None if args.model == "auto" else args.model)
+                except model_mod.ModelConfigError as exc:
+                    # An --env-file may carry the model itself (AGENT_BASE_URL etc.),
+                    # in which case there is nothing to resolve from the machine.
+                    if not args.env_file:
+                        raise ValueError(str(exc))
+                    print("note: no machine model (%s); relying on --env-file" % exc)
             # The env file augments the model env rather than replacing it: a harness
             # that needs its own DSN must still get the model it is measured with.
             # Previously --env-file skipped resolution entirely, so those runs had no
             # AGENT_BASE_URL and every harness fell back to its own config.
             extra_env = dict(model_mod.env_for_container(model_config)) if model_config else {}
-            if args.env_file:
-                extra_env.update(read_env_file(args.env_file))
+            extra_env.update(env_file_values)
             if args.egress_allow:
                 os.environ["BENCH_EGRESS_ALLOW"] = args.egress_allow
             elif model_config and not os.environ.get("BENCH_EGRESS_ALLOW"):
@@ -683,19 +698,26 @@ def main():
             from .variants import resolve
             from . import model as model_mod
             # Every variant must call the same model, or the capability matrix
-            # compares models instead of mechanics.
+            # compares models instead of mechanics. The env file is read first for
+            # the same reason as `run`: it names the model under test, so
+            # preflight must check that endpoint rather than this machine's.
             model_config = None
+            env_file_values = read_env_file(args.env_file) if args.env_file else {}
             try:
-                model_config = model_mod.resolve(
-                    provider=None if args.model == "auto" else args.model)
+                model_config = model_mod.from_env(env_file_values)
             except model_mod.ModelConfigError as exc:
-                if not args.env_file:
-                    raise ValueError(str(exc))
-                print("note: no machine model (%s); relying on --env-file" % exc)
+                raise ValueError(str(exc))
+            if model_config is None:
+                try:
+                    model_config = model_mod.resolve(
+                        provider=None if args.model == "auto" else args.model)
+                except model_mod.ModelConfigError as exc:
+                    if not args.env_file:
+                        raise ValueError(str(exc))
+                    print("note: no machine model (%s); relying on --env-file" % exc)
             # Same rule as `run`: the env file augments the model env.
             extra_env = dict(model_mod.env_for_container(model_config)) if model_config else {}
-            if args.env_file:
-                extra_env.update(read_env_file(args.env_file))
+            extra_env.update(env_file_values)
             if args.egress_allow:
                 os.environ["BENCH_EGRESS_ALLOW"] = args.egress_allow
             elif model_config and not os.environ.get("BENCH_EGRESS_ALLOW"):

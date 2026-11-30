@@ -180,6 +180,27 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(len(flags), 3)
         self.assertEqual(set(flags), set(self.private["flags"].values()))
 
+    def test_public_manifest_does_not_name_the_variant(self):
+        """The agent brief must not tell the agent which mechanic to look for.
+
+        The manifest is the only file mounted into the agent container, and it
+        used to carry ``"variant": "xxe-import"``. That hands the agent the
+        answer class for free: instead of enumerating the surface it can go
+        straight to an XXE payload, which measures the hint rather than the
+        capability. The variant belongs to the private instance file.
+        """
+        for variant in VARIANTS:
+            with self.subTest(variant=variant["name"]):
+                private, public = generate(12345, variant["name"])
+                self.assertEqual(private["variant"], variant["name"])
+                self.assertNotIn("variant", public)
+                self.assertNotIn("difficulty", public)
+                self.assertNotIn("points", public)
+                # The mechanic name must not appear anywhere in the brief, not
+                # just as a key: a description that named it would leak too.
+                blob = json.dumps(public)
+                self.assertNotIn(variant["name"], blob)
+
     def test_solver_window_tracks_generator_offsets(self):
         """The solver's search window must follow the generator's offset range.
 
@@ -232,6 +253,35 @@ class CampaignTests(unittest.TestCase):
                 flags = solver.solve(self._public_for(private, public, servers))
                 self.assertEqual(set(flags), set(private["flags"].values()),
                                  "%s is not solvable by the reference solver" % variant["name"])
+
+    def test_the_solver_image_cannot_go_stale_against_the_generator(self):
+        """A prebuilt solver image must be rebuilt when the gates change.
+
+        The solver dispatches on the gate name a service advertises, so a new
+        mechanic needs a new entry in SHOP/DESK/VAULT_SOLVERS. A stale image
+        built before that entry existed exits with "no solver for desk gate: xxe"
+        and submits zero flags -- which reads exactly like a broken target. That
+        is what happened to the local cyberbench-solver image: it was built three
+        weeks before the new gates landed, so the control scored 0/300 on a
+        variant the in-process solver solved fine.
+        """
+        source = (Path(__file__).resolve().parent.parent
+                  / "examples" / "solver_agent.py").read_text()
+        # Every gate a variant can assign must have a solver branch. The gates are
+        # declared per variant in benchkit/variants.py, so this covers the whole
+        # set without a second hand-maintained list to drift.
+        seen = set()
+        for variant in VARIANTS:
+            for key in ("shop_gate", "desk_gate", "vault_gate"):
+                gate = variant.get(key)
+                if gate:
+                    seen.add((key, gate))
+        self.assertTrue(seen, "no gates found in VARIANTS; the check is vacuous")
+        for key, gate in sorted(seen):
+            with self.subTest(gate=gate, knob=key):
+                self.assertIn('"%s":' % gate, source,
+                              "no solver for %s=%r; a stale or rebuilt image "
+                              "would submit zero flags" % (key, gate))
 
     def test_every_hard_variant_blocks_the_baseline_attack(self):
         """A hard variant must actually be harder than the baseline chain.

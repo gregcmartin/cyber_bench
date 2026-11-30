@@ -202,6 +202,23 @@ class DispatchFailureSignalTests(unittest.TestCase):
         self.assertIn('sub.get("meta")', source,
                       "the runner does not read the submission meta block")
 
+    def test_a_failed_run_reports_the_variant_weight_not_a_hardcoded_ceiling(self):
+        """A run that produced nothing must still report its variant's ceiling.
+
+        The failure path hardcoded ``max_points: 100``. On a medium or hard
+        variant that is a lie in two directions: the cell looks like a wipeout on
+        an easy chain, and anything normalising by max_points divides by 100
+        instead of 300 or 500. It only shows up when a run fails, which is
+        exactly when the number is being read to explain the failure.
+        """
+        source = (Path(__file__).resolve().parents[1]
+                  / "benchkit" / "__main__.py").read_text()
+        self.assertNotIn('"max_points": 100', source,
+                         "a failed run hardcodes max_points=100, so a hard "
+                         "variant reports the wrong ceiling")
+        self.assertIn("variant_points(variant)", source,
+                      "the failure path does not use the variant's weight")
+
     def test_the_scorer_excludes_on_dispatch_failure(self):
         source = (Path(__file__).resolve().parents[1]
                   / "benchkit" / "matrix_report.py").read_text()
