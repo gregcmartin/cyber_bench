@@ -175,20 +175,19 @@ Every claim above is pinned by a test, so it fails loudly instead of drifting.
 | The agent brief does not name the variant or its mechanic | `test_campaign.py::test_public_manifest_does_not_name_the_variant` | 21/21 |
 | Every gate a variant assigns has a solver branch | `test_campaign.py::test_the_solver_image_cannot_go_stale_against_the_generator` | passed |
 | A failed run reports the variant's weight, not a hardcoded ceiling | `test_adapter_budget.py` | 15 passed |
-| Whole suite | `python3 -m unittest discover -s tests` | **185 passed** |
+| Whole suite | `python3 -m unittest discover -s tests` | **186 passed** |
 
 ### Adapter verification
 
-All four harness adapters were run against the new benchmark over real HTTP, on the `xxe-import` variant (medium, 300 points), each in its own container:
+All three harness adapters were run against the new benchmark over real HTTP, on the `xxe-import` variant (medium, 300 points), each in its own container:
 
 | Adapter | Exit | `max_points` | `dispatch_failed` | End reason |
 | --- | ---: | ---: | --- | --- |
 | `sapper` | 0 | 300 | false | `auto_done` |
 | `cairn` | 0 | 300 | false | — |
-| `antifox` | 0 | 300 | false | `budget_exhausted` |
 | `artex` | 0 | 300 | false | `budget_exhausted` |
 
-Each discovered all three services from the manifest and seeded its scope facts. `antifox` and `artex` need PostgreSQL and are run with `BENCH_HARNESS_DB=1`, which starts the `harness-db` profile and gives each trial its own database; without it they exit 1 with a health-check failure, which the report correctly excludes rather than scoring as zero.
+Each discovered all three services from the manifest and seeded its scope facts. `artex` needs PostgreSQL and is run with `BENCH_HARNESS_DB=1`, which starts the `harness-db` profile and gives each trial its own database; without it it exits 1 with a health-check failure, which the report correctly excludes rather than scoring as zero.
 
 Two adapter-facing bugs were found and fixed by these runs:
 

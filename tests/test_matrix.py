@@ -18,8 +18,8 @@ class ProjectNameTests(unittest.TestCase):
 
     def test_each_harness_gets_its_own_project(self):
         names = {_project("baseline", label)
-                 for label in ("sapper", "antifox", "artex", "cairn")}
-        self.assertEqual(len(names), 4,
+                 for label in ("sapper", "artex", "cairn")}
+        self.assertEqual(len(names), 3,
                          "harnesses share a compose project: %s" % names)
 
     def test_a_variant_still_gets_a_distinct_project(self):
@@ -27,7 +27,7 @@ class ProjectNameTests(unittest.TestCase):
                             _project("jwt-forgery", "sapper"))
 
     def test_the_project_name_is_a_legal_compose_identifier(self):
-        name = _project("hash-length-extension", "antifox")
+        name = _project("hash-length-extension", "artex")
         self.assertRegex(name, r"^[a-z0-9][a-z0-9_-]*$")
         self.assertLessEqual(len(name), 63)
 

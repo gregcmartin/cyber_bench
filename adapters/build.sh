@@ -38,14 +38,12 @@ build_one() {
 
 case "${1:-all}" in
   sapper) build_one sapper sapper-v2 ;;
-  antifox) build_one antifox antifox ;;
   artex) build_one artex ARTEX ;;
   cairn) build_one cairn Cairn ;;
   all)
     build_one sapper sapper-v2
-    build_one antifox antifox
     build_one artex ARTEX
     build_one cairn Cairn
     ;;
-  *) echo "usage: $0 [sapper|antifox|artex|cairn|all]" >&2; exit 2 ;;
+  *) echo "usage: $0 [sapper|artex|cairn|all]" >&2; exit 2 ;;
 esac

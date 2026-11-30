@@ -4,7 +4,7 @@
 # than scored as capability zeros).
 #
 # Scope (the only zero-score cells in the grid that lacked engagement evidence):
-#   ssrf-key-fetch : antifox, artex, cairn, sapper   (the 0/4 row)
+#   ssrf-key-fetch : artex, cairn, sapper            (the 0/3 row)
 #   blind-sqli     : cairn                           (4 iters, 0 facts, state active)
 #   time-blind-sqli: cairn                           (1 iter,  0 facts, state active)
 #
@@ -111,7 +111,6 @@ echo "started $(date) stamp=$STAMP"
 echo "root=$ROOT timeout=$TIMEOUT parallel=$PARALLEL"
 
 rc=0
-run_column antifox ssrf-key-fetch || rc=1
 run_column artex   ssrf-key-fetch || rc=1
 run_column cairn   ssrf-key-fetch blind-sqli time-blind-sqli || rc=1
 run_column sapper  ssrf-key-fetch || rc=1

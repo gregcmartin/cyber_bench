@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 
 ADAPTERS = Path(__file__).resolve().parents[1] / "adapters"
-HARNESSES = ("antifox", "artex", "cairn", "sapper")
+HARNESSES = ("artex", "cairn", "sapper")
 
 
 def _source(harness):
@@ -169,9 +169,9 @@ class DispatchFailureSignalTests(unittest.TestCase):
 
     def test_server_adapters_use_positive_failure_evidence_not_just_zero_findings(self):
         # findings==0 cannot tell "engaged but found nothing" (capability) from "the
-        # model never answered" (infrastructure). antifox/artex must decide from the
+        # model never answered" (infrastructure). artex must decide from the
         # llmpool chain-exhausted marker, so an engaged capability zero is not excluded.
-        for harness in ("antifox", "artex"):
+        for harness in ("artex",):
             with self.subTest(harness=harness):
                 source = _source(harness)
                 self.assertIn("llmpool_exhausted", source,

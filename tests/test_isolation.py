@@ -198,7 +198,7 @@ class CompareDiscoveryTests(unittest.TestCase):
 class HarnessDsnTests(unittest.TestCase):
     """A PostgreSQL-backed harness must get a DSN without an --env-file.
 
-    Both server harnesses (antifox, ARTEX) failed to boot when the DSN was absent
+    The PostgreSQL-backed harness (ARTEX) failed to boot when the DSN was absent
     and scored zero for consequence-free infrastructure reasons; the run report
     then read exactly like agent failure. These pin that a bare `run` supplies one.
     """

@@ -16,7 +16,7 @@ scored: the process was killed before scoring, so the cell has no result.
 
 Usage:
     python3 scripts/verify-grid.py instances/matrix-v2
-    python3 scripts/verify-grid.py instances/matrix-v2 --harnesses antifox artex cairn sapper
+    python3 scripts/verify-grid.py instances/matrix-v2 --harnesses artex cairn sapper
 """
 
 import argparse
@@ -24,7 +24,7 @@ import json
 import sys
 from pathlib import Path
 
-HARNESSES = ("antifox", "artex", "cairn", "sapper")
+HARNESSES = ("artex", "cairn", "sapper")
 
 
 def main():

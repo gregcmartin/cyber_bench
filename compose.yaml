@@ -80,7 +80,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
 
-  # Harnesses that keep their fact store in PostgreSQL (antifox, ARTEX) need a
+  # Harnesses that keep their fact store in PostgreSQL (ARTEX) need a
   # database. It is behind a profile so the default stack stays lean, and it joins
   # agentnet so a harness container can reach it by service name. It has no host
   # port: nothing outside the trial needs to talk to it.

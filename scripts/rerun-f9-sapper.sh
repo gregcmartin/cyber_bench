@@ -9,8 +9,8 @@
 # capability zero is scored, not excluded. This re-runs that cell with the fixed
 # image so sapper's column is complete and a verdict is drawable.
 #
-# Waits for the antifox/artex refinement (tmux ref9b) to finish first: the ssrf
-# variant has one port slot, so this must not contend with it.
+# Waits for the artex refinement (tmux ref9b) to finish first: the ssrf variant has
+# one port slot, so this must not contend with it.
 #
 #   tmux new-session -d -s ref9c "cd ~/Desktop/cyber_bench && scripts/rerun-f9-sapper.sh >> logs/f9-rerun-sapper-master.log 2>&1"
 set -uo pipefail
@@ -28,7 +28,7 @@ export BENCH_HARNESS_DB=1
 # '=ref9b' forces an exact session match: a bare '-t ref9b' would also prefix-match
 # a longer session name, and a bare '-t ref9' prefix-matches ref9b itself.
 while tmux has-session -t '=ref9b' 2>/dev/null; do
-  echo "[wait] antifox/artex refinement (ref9b) still active; sleeping 60s"
+  echo "[wait] artex refinement (ref9b) still active; sleeping 60s"
   sleep 60
 done
 echo "[wait] ref9b finished; proceeding"

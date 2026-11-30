@@ -235,8 +235,8 @@ def _permutation_harness_effect(cells, trials=2000):
     shuffling which harness solved each variant reproduces the sampling
     distribution of the spread.
 
-    Reported as a p-value because n is small. Four harnesses over twenty-one
-    variants is 84 cells but only 21 independent comparisons, and a gap of one
+    Reported as a p-value because n is small. Three harnesses over twenty-one
+    variants is 63 cells but only 21 independent comparisons, and a gap of one
     or two variants is well inside what chance produces.
     """
     harnesses = sorted({c["harness"] for c in cells})

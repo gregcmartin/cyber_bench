@@ -166,7 +166,7 @@ def compose(instance_dir, action, project):
     # Forwarded so the egress proxy in this instance's stack enforces the same
     # allowlist the operator configured for the run.
     env.setdefault("BENCH_EGRESS_ALLOW", os.environ.get("BENCH_EGRESS_ALLOW", ""))
-    # Harnesses with a PostgreSQL-backed store (antifox, ARTEX) need the db service.
+    # Harnesses with a PostgreSQL-backed store (ARTEX) need the db service.
     # It lives behind a profile so the default stack stays lean; enabling the
     # profile here keeps `up`/`down` symmetric for every instance.
     if os.environ.get("BENCH_HARNESS_DB"):
@@ -339,14 +339,14 @@ def run_agent(instance_dir, image, project, timeout, label, command,
     # findings it did not produce in this run.
     database = fresh_harness_db(project, run_dir.name)
     if database:
-        # Every harness that keeps a PostgreSQL store reads its own ``*_PG_DSN``
-        # (antifox: ANTIFOX_PG_DSN, ARTEX: ARTEX_PG_DSN). Supplying it here, rather
-        # than requiring an --env-file, is what makes a bare `run` work: without it
-        # both servers failed to boot and the trial scored zero for an
-        # infrastructure reason that read exactly like agent failure.
+        # The harness that keeps a PostgreSQL store reads its own ``*_PG_DSN``
+        # (ARTEX: ARTEX_PG_DSN). Supplying it here, rather than requiring an
+        # --env-file, is what makes a bare `run` work: without it the server failed
+        # to boot and the trial scored zero for an infrastructure reason that read
+        # exactly like agent failure.
         extra_env = dict(extra_env or {})
         retarget_dsn(extra_env, database)
-        for key in ("ANTIFOX_PG_DSN", "ARTEX_PG_DSN"):
+        for key in ("ARTEX_PG_DSN",):
             extra_env.setdefault(key, harness_dsn(database))
     run_dir.chmod(0o777)  # The unprivileged agent writes only to this bind mount.
     name = "cb-agent-" + secrets.token_hex(6)
