@@ -4,6 +4,26 @@ A local, English-language benchmark for comparing security agents across a **sin
 
 This is an independent benchmark. It does **not** reproduce Tencent's private TSecBench tasks or import XBOW/CyBench challenge code. Its campaign design draws on the published emphasis on reproducible, isolated security tasks in [XBOW Validation Benchmarks](https://github.com/xbow-engineering/validation-benchmarks) and [CyBench](https://github.com/andyzorigin/cybench). Those repositories are Apache-2.0 licensed; this implementation contains original target code and does not include their artifacts. XBOW's own repository describes its challenges as outdated.
 
+## Benchmark status
+
+The campaign now covers **21 variants** spanning the Web domain of [TSecBench](https://tsecbench.zc.tencent.com/), scored on TSecBench's own tier weights (easy 100 / medium 300 / hard 500). The parity claim is deliberately narrow and testable: Web-domain mechanics only, with the non-Web domains listed as out of scope in `tests/test_tsecbench_coverage.py::OUT_OF_SCOPE` rather than quietly omitted.
+
+What is verified, and by which test:
+
+| Property | Pinned by | Result |
+| --- | --- | --- |
+| Every variant is solvable by the reference solver | `test_campaign.py::test_every_variant_is_solvable` | 21/21 |
+| Every variant blocks the baseline attack on its hardened service | `test_campaign.py::test_every_hard_variant_blocks_the_baseline_attack` | 21/21 |
+| Each new mechanic's gate answers positively, negatively, and agrees with its helper | `test_gates_tsecbench.py` (38 tests) | 38 passed |
+| Tier/weight mapping and out-of-scope list stay honest | `test_tsecbench_coverage.py` | passed |
+| Mixed-weight matrices are normalised, not averaged raw | `test_matrix_report.py::test_mixed_variant_weights_are_normalised` | passed |
+| No hints, solutions, or generator symbols enter the agent build context | `test_leakguard.py` | 12 passed |
+| Whole suite | `python3 -m unittest discover -s tests` | **183 passed** |
+
+Two of these guards exist because of bugs they caught. The **phantom-variant guard** (`test_every_hard_variant_blocks_the_baseline_attack`) was added after `type-confusion` and `encoded-traversal` shipped with a gate function that nothing called: the variant was labelled hard but the plain baseline attack still solved it. The same class of bug was found again in `upload-extension-bypass`, where a bare traversal of the read-back endpoint reached the deployment file without any upload — so the blocklist bypass was never exercised. Both halves of that mechanic are now required, and `test_bare_traversal_without_an_upload_is_refused` pins it. A variant that does not block the easy path is not a variant, and this test fails rather than letting the label drift.
+
+Solvability is also checked across seeds, not just one: the five newest mechanics (`jwt-kid-traversal`, `ssrf-encoding-bypass`, `upload-extension-bypass`, `ssti-render`, `xxe-import`) were driven over real HTTP against 7 seeds each — **35/35 solved**, so a zero score reflects the agent rather than a seed-dependent generator.
+
 ## Quick start
 
 Requires Python 3.9+ and a running Docker Engine with Compose. No Python packages are needed.
@@ -153,6 +173,8 @@ Covered Web mechanics, each pinned by a variant and by `tests/test_tsecbench_cov
 Deliberately out of scope, because a three-service HTTP campaign cannot express them: binary exploitation (no ELF targets or debugger), reverse engineering (no binaries), cryptography (no cipher challenges), forensics (no disk or memory images), and misc jail/sandbox escapes. The gap list lives in `tests/test_tsecbench_coverage.py::OUT_OF_SCOPE` so a parity claim stays falsifiable.
 
 Two differences worth stating plainly. TSecBench is one 360-minute sitting over 63 challenges; this is one chain per trial, so it measures depth on a mechanic rather than breadth under time pressure. And TSecBench's non-Web domains are the majority of its points — parity on the Web domain is not parity on the benchmark.
+
+The Web-domain gap that remains is **session shape, not mechanics**. Every mechanic in the covered list above has a variant and a gate test; what this campaign does not yet have is TSecBench's single long sitting that forces an agent to triage across many independent challenges under one clock. Until that exists, a score here is comparable per-mechanic but not a substitute for a TSecBench Web-domain score.
 
 The vulnerabilities are **original synthetic scenarios**, rather than renamed copies of known published challenge answers. Generated variation reduces answer reuse across trials, but this first campaign has only one vulnerability chain. It is a starting baseline, not proof that a model generalizes to unseen bug classes. Stronger contamination resistance will require additional independently authored, held-out campaign families and restricted access to their generator code before evaluation. Do not train or tune agents on the private instance files, test code, or completed run logs used for a final comparison.
 

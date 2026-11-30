@@ -67,6 +67,13 @@ HARDENS = {
     "blind-sqli": "desk", "time-blind-sqli": "desk", "second-order-sqli": "desk",
     "jwt-forgery": "desk", "jwt-alg-none": "desk",
     "encoded-traversal": "vault", "allowlist-bypass": "vault",
+    # Added for TSecBench Web-domain parity. Each must close the baseline attack
+    # on the service it hardens, or it is a phantom variant.
+    "ssrf-encoding-bypass": "shop",
+    "jwt-kid-traversal": "desk",
+    "ssti-render": "desk",
+    "xxe-import": "desk",
+    "upload-extension-bypass": "vault",
 }
 
 
