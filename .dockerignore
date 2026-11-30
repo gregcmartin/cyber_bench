@@ -5,3 +5,11 @@ README.md
 .git/
 __pycache__/
 *.pyc
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.flocode/
+logs/
+.DS_Store

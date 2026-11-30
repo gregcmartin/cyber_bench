@@ -191,7 +191,7 @@ def ensure_egress_allowlist(instance_dir, project, allowlist):
     # sufficient: the proxy's *code* must also be current. An earlier version
     # returned early here whenever the env matched, which kept a stale image
     # alive across runs -- the proxy then denied its own allowlist entry
-    # ("10.10.0.102:8002" parsed as a bare host) and every model call 403'd.
+    # ("192.0.2.102:8002" parsed as a bare host) and every model call 403'd.
     # Recreating with --build is cheap (Docker layer cache) and cannot go stale.
     env = os.environ.copy()
     env["BENCH_INSTANCE_FILE"] = str(Path(instance_dir).resolve() / "instance.json")
@@ -380,6 +380,17 @@ def run_agent(instance_dir, image, project, timeout, label, command,
         report = {"campaign": "cross-service-web-1", "points": 0, "max_points": 100,
                   "stages": {"record": False, "search": False, "file": False},
                   "full_chain": False, "error": str(exc)}
+    # The adapter's own account of how the run ended and whether the model engaged.
+    # Carried into the report so the scorer can exclude a dispatch-failure zero
+    # (model never answered) instead of counting it as a capability result.
+    adapter_meta = None
+    if submitted.is_file() and not submitted.is_symlink():
+        try:
+            sub = json.loads(submitted.read_text())
+            if isinstance(sub, dict) and isinstance(sub.get("meta"), dict):
+                adapter_meta = sub["meta"]
+        except (ValueError, OSError):
+            pass
     report.update({"image": image, "label": run_dir.name, "duration_seconds": duration,
                    "exit_code": exit_code, "timed_out": timed_out,
                    # The budget this cell was measured under. A timeout is only
@@ -400,6 +411,7 @@ def run_agent(instance_dir, image, project, timeout, label, command,
                    # Which fact store this trial used, so a report can be traced
                    # back to the rows it was scored from.
                    "harness_db": database,
+                   "adapter_meta": adapter_meta,
                    "agent_log_sha256": hashlib.sha256(output.encode()).hexdigest()})
     (run_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     return run_dir, report

@@ -99,6 +99,16 @@ def main():
         print("  %-24s %-9s" % (variant, harness))
         problems.append("%s/%s timed out" % (variant, harness))
 
+    # A clean-exit cell can still be an infrastructure zero: the adapter harvested
+    # nothing because the model never answered. exit_code/timed_out alone miss it,
+    # so check the adapter's own dispatch-failure stamp before certifying the grid.
+    dispatch_failed = [(v, h) for v, h, r in cells
+                       if (r.get("adapter_meta") or {}).get("dispatch_failed")]
+    print("dispatch failed: %d" % len(dispatch_failed))
+    for variant, harness in dispatch_failed:
+        print("  %-24s %-9s" % (variant, harness))
+        problems.append("%s/%s model dispatch failed (infrastructure)" % (variant, harness))
+
     if missing:
         problems.append("%d cell(s) have no report" % len(missing))
 

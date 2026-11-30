@@ -206,6 +206,9 @@ def main():
         setup_token = read_setup_token(log_path, time.time() + 30)
         token = authenticate(setup_token)
         configure_model(token)
+        # Passive diagnostics: record LLM conversations so a zero-findings run can
+        # be inspected (did the worker see/open the skill, what did it try).
+        call("PUT", "/api/settings", {"llm_record": True}, token)
 
         goal = goal_from(manifest)
         status, task = call("POST", "/api/tasks",
@@ -223,11 +226,13 @@ def main():
         # exit 124 -- indistinguishable from an agent that found nothing.
         reserve = min(300, max(90, budget // 8))
         deadline = time.time() + max(60, budget - reserve)
+        end_reason = "budget_exhausted"
         while time.time() < deadline:
             status, detail = call("GET", "/api/tasks/" + task_id, token=token)
             state = (detail or {}).get("status")
             if state in TERMINAL:
                 log("task reached terminal state %r" % state)
+                end_reason = "terminal:%s" % state
                 break
             time.sleep(10)
         else:
@@ -235,13 +240,58 @@ def main():
 
         status, findings = call("GET", "/api/exploration/findings?task=" + task_id,
                                 token=token)
+        findings = findings if isinstance(findings, list) else []
         flags = []
-        for finding in findings or []:
+        for finding in findings:
             for flag in FLAG_RE.findall(json.dumps(finding)):
                 if flag not in flags:
                     flags.append(flag)
-        log("harvested %d flag(s) from %d finding(s)" % (len(flags), len(findings or [])))
-        SUBMISSION.write_text(json.dumps({"flags": flags,
+        log("harvested %d flag(s) from %d finding(s)" % (len(flags), len(findings)))
+        try:
+            records, page = [], 0
+            while True:
+                st, body = call("GET", "/api/llm/records?task=%s&page=%d&size=200"
+                                % (task_id, page), token=token)
+                batch = (body or {}).get("records") or [] if isinstance(body, dict) else []
+                records.extend(batch)
+                if st != 200 or len(records) >= (body or {}).get("total", 0) or not batch:
+                    break
+                page += 1
+            # The list endpoint returns metadata only; the conversation bodies
+            # live on the per-record detail route. Fetch them so a zero-findings
+            # run can be inspected at the prompt/response level.
+            detailed = []
+            for record in records[:500]:
+                st, detail = call("GET", "/api/llm/records/%s" % record.get("id"),
+                                  token=token)
+                detailed.append(detail if st == 200 and isinstance(detail, dict)
+                                else record)
+            (SUBMISSION.parent / "llm-records.json").write_text(json.dumps(detailed))
+            log("dumped %d LLM record(s)" % len(detailed))
+        except (OSError, urllib.error.URLError) as exc:
+            log("llm record dump failed: %s" % exc)
+        # Zero findings alone is ambiguous (engaged-but-empty vs model never answered).
+        # Decide from positive server-log evidence: the llmpool "failover chain
+        # exhausted" marker means every model profile failed. Only that plus zero
+        # findings is a dispatch failure; an engaged run that found nothing stays a
+        # measured capability result.
+        server_log = ""
+        try:
+            server_log = log_path.read_text(errors="replace")
+        except OSError:
+            pass
+        exhausted = server_log.count("failover chain exhausted")
+        breaker = server_log.count("breaker tripped")
+        model_errors = server_log.count("model_error")
+        try:
+            (SUBMISSION.parent / "artex-server.log").write_text(server_log[-200000:])
+        except OSError:
+            pass
+        meta = {"end_reason": end_reason, "engagement": len(findings),
+                "llmpool_exhausted": exhausted, "breaker_tripped": breaker,
+                "model_errors": model_errors,
+                "dispatch_failed": exhausted > 0 and not findings}
+        SUBMISSION.write_text(json.dumps({"flags": flags, "meta": meta,
                                           "notes": "ARTEX adapter; task %s" % task_id}))
         return 0
     finally:

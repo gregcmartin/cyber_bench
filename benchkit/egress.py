@@ -52,7 +52,7 @@ def host_allowed(host, allowlist):
         entry = entry.strip().lower().rstrip(".")
         if not entry:
             continue
-        # An entry may carry a port ("10.0.0.5:13038"); the host part is what
+        # An entry may carry a port ("192.0.2.5:13038"); the host part is what
         # matching is about, and port_allowed() enforces the port.
         entry_host = entry.rsplit(":", 1)[0] if ":" in entry else entry
         if host == entry_host or host.endswith("." + entry_host):
@@ -177,7 +177,7 @@ class EgressHandler(BaseHTTPRequestHandler):
 
         Plain HTTP matters here because mesh model endpoints are served over
         plaintext HTTP on the private WireGuard network (e.g.
-        ``http://10.10.0.102:8002/v1``). Without this the agent could reach its
+        ``http://192.0.2.102:8002/v1``). Without this the agent could reach its
         model only over TLS, which the mesh does not offer.
         """
         length = int(self.headers.get("Content-Length") or 0)

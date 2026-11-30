@@ -149,5 +149,65 @@ class DispatchSliceTests(unittest.TestCase):
                          "cairn's dispatch slice can outlive the harvest deadline")
 
 
+class DispatchFailureSignalTests(unittest.TestCase):
+    """A clean-exit zero caused by the model never answering must be detectable.
+
+    The adapters harvest and return 0 even when every model call timed out, so the
+    scorer's exit_code/timed_out filters counted infrastructure zeros as capability
+    results (the ssrf-key-fetch 0/4 artifact). Each adapter must stamp its submission
+    with a dispatch-failure signal, and the runner must carry it into the report.
+    """
+
+    def test_every_adapter_stamps_a_dispatch_failure_signal(self):
+        for harness in HARNESSES:
+            with self.subTest(harness=harness):
+                source = _source(harness)
+                self.assertIn('"dispatch_failed"', source,
+                              "%s does not record whether the model engaged" % harness)
+                self.assertIn('"meta"', source,
+                              "%s does not write a meta block into its submission" % harness)
+
+    def test_server_adapters_use_positive_failure_evidence_not_just_zero_findings(self):
+        # findings==0 cannot tell "engaged but found nothing" (capability) from "the
+        # model never answered" (infrastructure). antifox/artex must decide from the
+        # llmpool chain-exhausted marker, so an engaged capability zero is not excluded.
+        for harness in ("antifox", "artex"):
+            with self.subTest(harness=harness):
+                source = _source(harness)
+                self.assertIn("llmpool_exhausted", source,
+                              "%s does not record llmpool failure evidence" % harness)
+                self.assertIn("exhausted > 0 and not findings", source,
+                              "%s flags dispatch failure from findings alone, which "
+                              "mislabels an engaged capability zero as infrastructure" % harness)
+
+    def test_sapper_uses_positive_reason_engagement_not_just_zero_explored(self):
+        # explored==0 with dispatch timeouts against sapper's OWN explore slice is a
+        # capability/pacing zero when the commander engaged the model (proposed
+        # intents / returned an answer). sapper must decide from that positive
+        # evidence, not explored alone, or it mislabels an engaged zero as infra.
+        source = _source("sapper")
+        self.assertIn("reason_engaged", source,
+                      "sapper does not record reason engagement evidence")
+        self.assertIn("proposed intents", source,
+                      "sapper does not detect commander engagement from its auto log")
+        self.assertIn("and not reason_engaged", source,
+                      "sapper flags dispatch failure from explored==0 alone, which "
+                      "mislabels an engaged capability zero as infrastructure")
+
+    def test_the_runner_carries_adapter_meta_into_the_report(self):
+        source = (Path(__file__).resolve().parents[1]
+                  / "benchkit" / "__main__.py").read_text()
+        self.assertIn('"adapter_meta"', source,
+                      "the runner drops the adapter's dispatch-failure signal")
+        self.assertIn('sub.get("meta")', source,
+                      "the runner does not read the submission meta block")
+
+    def test_the_scorer_excludes_on_dispatch_failure(self):
+        source = (Path(__file__).resolve().parents[1]
+                  / "benchkit" / "matrix_report.py").read_text()
+        self.assertIn('meta.get("dispatch_failed")', source,
+                      "the scorer does not exclude dispatch-failure cells")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -90,6 +90,32 @@ class MatrixReportTests(unittest.TestCase):
         self.assertIn("infrastructure", data["excluded"][0]["reason"])
         self.assertNotIn("beta", data["harnesses"])
 
+    def test_a_clean_exit_dispatch_failure_is_excluded_not_scored_as_zero(self):
+        # The ssrf-key-fetch shape: the adapter harvested and exited 0, but the
+        # model never answered (dispatch_failed). exit_code alone misses it; the
+        # adapter's stamp must exclude it so plumbing is not read as capability.
+        _write_cell(self.root, "baseline", "alpha", 100, True)
+        _write_cell(self.root, "baseline", "beta", 0, False, exit_code=0,
+                    adapter_meta={"dispatch_failed": True, "engagement": 0,
+                                  "end_reason": "budget_exhausted"})
+        data = mr.build(self.root)
+        self.assertEqual(len(data["excluded"]), 1)
+        self.assertIn("dispatch", data["excluded"][0]["reason"])
+        self.assertIn("infrastructure", data["excluded"][0]["reason"])
+        self.assertNotIn("beta", data["harnesses"])
+
+    def test_a_zero_with_engagement_is_a_measured_capability_result(self):
+        # A harness that engaged (captured findings) but found no flags is a real
+        # capability zero, not infrastructure. It must stay in the measurement.
+        _write_cell(self.root, "baseline", "alpha", 100, True)
+        _write_cell(self.root, "hard", "alpha", 0, False, exit_code=0,
+                    adapter_meta={"dispatch_failed": False, "engagement": 7,
+                                  "end_reason": "terminal:done"})
+        data = mr.build(self.root)
+        self.assertEqual(data["excluded"], [])
+        self.assertEqual(data["harnesses"]["alpha"]["trials"], 2)
+        self.assertEqual(data["harnesses"]["alpha"]["solved"], 1)
+
     def test_self_test_runs_are_excluded(self):
         # The reference solver is not an agent measurement.
         _write_cell(self.root, "baseline", "alpha", 100, True)
@@ -226,6 +252,18 @@ class ExclusionReasonTests(unittest.TestCase):
         reason = _exclusion_reason({"timed_out": False, "exit_code": 2,
                                     "self_test": False})
         self.assertIn("infrastructure failure", reason)
+
+    def test_a_dispatch_failure_is_named_apart_from_a_crash(self):
+        from benchkit.matrix_report import _exclusion_reason
+
+        reason = _exclusion_reason({"timed_out": False, "exit_code": 0,
+                                    "self_test": False,
+                                    "adapter_meta": {"dispatch_failed": True,
+                                                     "engagement": 0,
+                                                     "end_reason": "budget_exhausted"}})
+        self.assertIn("dispatch", reason)
+        self.assertIn("infrastructure", reason)
+        self.assertIn("not a capability result", reason)
 
     def test_a_self_test_is_named_as_one(self):
         from benchkit.matrix_report import _exclusion_reason

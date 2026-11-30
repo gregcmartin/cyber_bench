@@ -4,3 +4,8 @@ instances/
 .DS_Store
 logs/
 .flocode/
+.env
+.env.*
+!.env.example
+*.pem
+*.key

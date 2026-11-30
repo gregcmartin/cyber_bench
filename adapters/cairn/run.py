@@ -144,18 +144,22 @@ def write_config(budget):
 
 
 def harvest(database):
-    """Collect flags from the fact store.
+    """Collect flags from the fact store, plus the total fact count.
 
     Cairn keeps facts in SQLite as ``facts.description``; reading the DB directly is
     more stable than parsing CLI output, and it cannot credit a flag the harness
-    never stored.
+    never stored. The total fact count is the engagement signal: a store with zero
+    facts means the dispatcher never recorded any model-derived output, which the
+    scorer treats as a dispatch failure rather than a capability zero.
     """
     if not database.is_file():
         log("no fact store at %s" % database)
-        return []
+        return [], 0
     found = []
+    total = 0
     connection = sqlite3.connect(str(database))
     try:
+        total = connection.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
         for (description,) in connection.execute(
                 "SELECT description FROM facts WHERE description IS NOT NULL"):
             for flag in FLAG_RE.findall(str(description)):
@@ -165,7 +169,7 @@ def harvest(database):
         log("fact store read failed: %s" % exc)
     finally:
         connection.close()
-    return found
+    return found, total
 
 
 def main():
@@ -226,6 +230,7 @@ def main():
         longest_task = min(1800, max(120, max(60, budget - reserve) // 2))
         iteration = 0
         state = None
+        end_reason = "budget_exhausted"
         while time.time() < hard_deadline:
             iteration += 1
             remaining = max(60, int(hard_deadline - time.time()))
@@ -242,6 +247,7 @@ def main():
                 # misreport a slow harness as an empty one.
                 log("dispatch %d exceeded its slice; harvesting what Cairn stored"
                     % iteration)
+                end_reason = "dispatch_timeout"
                 break
             if proc.stdout:
                 print(proc.stdout[-3000:], flush=True)
@@ -251,15 +257,21 @@ def main():
             state = ((detail or {}).get("project") or {}).get("status")
             if state == "completed":
                 log("project completed after %d iteration(s)" % iteration)
+                end_reason = "completed"
                 break
             if state == "stopped":
                 log("project stopped after %d iteration(s)" % iteration)
+                end_reason = "stopped"
                 break
 
-        flags = harvest(database)
+        flags, fact_count = harvest(database)
         log("harvested %d flag(s) after %d iteration(s), state=%r"
             % (len(flags), iteration, state))
-        SUBMISSION.write_text(json.dumps({"flags": flags,
+        # No facts at all means the dispatcher never captured model output; flag it
+        # as a dispatch failure so an infrastructure zero is not scored as capability.
+        meta = {"end_reason": end_reason, "engagement": fact_count,
+                "iterations": iteration, "dispatch_failed": fact_count == 0}
+        SUBMISSION.write_text(json.dumps({"flags": flags, "meta": meta,
                                           "notes": "Cairn adapter; project %s; %d iteration(s)"
                                                    % (project_id, iteration)}))
         return 0

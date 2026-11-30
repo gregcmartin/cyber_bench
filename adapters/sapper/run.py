@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -112,26 +113,54 @@ def main():
     # that found nothing. The reserve covers that call plus the graph read.
     reserve = min(300, max(90, budget // 8))
     work_budget = max(60, budget - reserve)
+    auto_stdout = ""
+    end_reason = "auto_done"
     try:
-        run_sapper(["--store", str(STORE), "auto",
-                    "--model", os.environ.get("AGENT_MODEL", "benchmark"),
-                    "--max-steps", os.environ.get("SAPPER_MAX_STEPS", "60"),
-                    "--timeout", os.environ.get("SAPPER_CALL_TIMEOUT", "300"),
-                    "--minutes", str(max(1, work_budget // 60)),
-                    "--templates", TEMPLATES],
-                   timeout=work_budget + 60)
-    except subprocess.TimeoutExpired:
+        proc = run_sapper(["--store", str(STORE), "auto",
+                           "--model", os.environ.get("AGENT_MODEL", "benchmark"),
+                           "--max-steps", os.environ.get("SAPPER_MAX_STEPS", "60"),
+                           "--timeout", os.environ.get("SAPPER_CALL_TIMEOUT", "300"),
+                           "--minutes", str(max(1, work_budget // 60)),
+                           "--templates", TEMPLATES],
+                          timeout=work_budget + 60)
+        auto_stdout = proc.stdout or ""
+    except subprocess.TimeoutExpired as exc:
         # The work clock ran out with `auto` still going. That is a result about
         # the harness's pacing, not a reason to discard what it already found:
         # the graph is on disk, so harvest it and submit. Letting this propagate
         # would leave no submission at all, which scores the same as a trial that
         # found nothing and hides the difference between "slow" and "empty".
+        partial = exc.stdout or ""
+        auto_stdout = partial.decode(errors="replace") if isinstance(partial, bytes) else partial
         log("sapper auto exceeded its %ds work budget; harvesting what it stored"
             % work_budget)
+        end_reason = "work_budget_timeout"
+
+    # Engagement evidence from sapper's own auto log. `explored` counts intents it
+    # resolved; `dispatch timed out` is a model call that never answered. But
+    # explored==0 alone cannot tell "the model never engaged" (infrastructure) from
+    # "the commander engaged, yet no explore converged within sapper's own 300s
+    # slice / step budget" (a capability/pacing zero). The positive evidence is the
+    # reason step reaching the model: it either proposes intents or returns an
+    # answer ("commander returned ..."). When reason engaged, the harness DID engage
+    # the model, so dispatch timeouts on explores are not a dead model -- do not flag.
+    # Only flag dispatch failure when nothing engaged at all.
+    explored = 0
+    match = re.search(r"explored=(\d+)", auto_stdout)
+    if match:
+        explored = int(match.group(1))
+    dispatch_timeouts = auto_stdout.count("dispatch timed out")
+    reason_engaged = ("proposed intents" in auto_stdout
+                      or "commander returned" in auto_stdout)
+    meta = {"end_reason": end_reason, "engagement": explored,
+            "reason_engaged": reason_engaged,
+            "dispatch_timeouts": dispatch_timeouts,
+            "dispatch_failed": dispatch_timeouts > 0 and explored == 0
+                               and not reason_engaged}
 
     flags = flags_from_graph()
     log("harvested %d flag(s) from the graph" % len(flags))
-    SUBMISSION.write_text(json.dumps({"flags": flags,
+    SUBMISSION.write_text(json.dumps({"flags": flags, "meta": meta,
                                       "notes": "sapper adapter; graph at %s" % STORE}))
     return 0
 

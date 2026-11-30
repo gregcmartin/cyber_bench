@@ -139,9 +139,9 @@ class MeshDiscoveryTests(unittest.TestCase):
 
     def test_ready_deepseek_model_is_discovered(self):
         payload = {"models": [
-            {"model_id": "kimi-k3.1-pro", "state": "ready", "endpoint": "http://10.0.0.1:8000/v1"},
+            {"model_id": "kimi-k3.1-pro", "state": "ready", "endpoint": "http://192.0.2.1:8000/v1"},
             {"model_id": "deepseek-v4.1-flash", "state": "ready",
-             "endpoint": "http://10.10.0.102:8002/v1"},
+             "endpoint": "http://192.0.2.102:8002/v1"},
         ]}
         original = model.subprocess.run
         model.subprocess.run = self._fake(payload)
@@ -150,13 +150,13 @@ class MeshDiscoveryTests(unittest.TestCase):
         finally:
             model.subprocess.run = original
         self.assertEqual(found["model"], "deepseek-v4.1-flash")
-        self.assertEqual(found["base_url"], "http://10.10.0.102:8002/v1")
+        self.assertEqual(found["base_url"], "http://192.0.2.102:8002/v1")
 
     def test_not_ready_models_are_ignored(self):
         """A listed-but-not-ready service fails every call and reads as incapability."""
         payload = {"models": [
             {"model_id": "deepseek-v4.1-flash", "state": "stale",
-             "endpoint": "http://10.10.0.102:8002/v1"},
+             "endpoint": "http://192.0.2.102:8002/v1"},
         ]}
         original = model.subprocess.run
         model.subprocess.run = self._fake(payload)
@@ -174,7 +174,7 @@ class MeshDiscoveryTests(unittest.TestCase):
             original = model.subprocess.run
             model.subprocess.run = self._fake({"models": [
                 {"model_id": "deepseek-v4.1-flash", "state": "ready",
-                 "endpoint": "http://10.10.0.102:8002/v1"}]})
+                 "endpoint": "http://192.0.2.102:8002/v1"}]})
             try:
                 config = model.resolve(path)
             finally:
@@ -198,8 +198,8 @@ class MeshDiscoveryTests(unittest.TestCase):
 
     def test_nonstandard_port_allowlist_is_exact(self):
         """A mesh endpoint on :8002 must open that port, not the whole host."""
-        config = {"base_url": "http://10.10.0.102:8002/v1", "host": "10.10.0.102"}
-        self.assertEqual(model.allowlist_for(config), ["10.10.0.102:8002"])
+        config = {"base_url": "http://192.0.2.102:8002/v1", "host": "192.0.2.102"}
+        self.assertEqual(model.allowlist_for(config), ["192.0.2.102:8002"])
 
     def test_unreachable_endpoint_is_reported(self):
         """A dead model must be detectable so it is not scored as incapability."""

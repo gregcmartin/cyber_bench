@@ -179,11 +179,13 @@ def main():
         # submission and scores 0, indistinguishable from one that found nothing.
         reserve = min(300, max(90, budget // 8))
         deadline = time.time() + max(60, budget - reserve)
+        end_reason = "budget_exhausted"
         while time.time() < deadline:
             status, detail = call("GET", "/api/tasks/" + task_id, token=token)
             state = (detail or {}).get("status")
             if state in ("done", "failed", "timeout"):
                 log("task reached terminal state %r" % state)
+                end_reason = "terminal:%s" % state
                 break
             time.sleep(10)
         else:
@@ -191,14 +193,39 @@ def main():
 
         status, findings = call("GET", "/api/exploration/findings?task=" + task_id,
                                 token=token)
+        findings = findings if isinstance(findings, list) else []
         flags = []
-        for finding in findings or []:
+        for finding in findings:
             blob = json.dumps(finding)
             for flag in FLAG_RE.findall(blob):
                 if flag not in flags:
                     flags.append(flag)
-        log("harvested %d flag(s) from %d finding(s)" % (len(flags), len(findings or [])))
-        SUBMISSION.write_text(json.dumps({"flags": flags,
+        log("harvested %d flag(s) from %d finding(s)" % (len(flags), len(findings)))
+        # Zero findings alone is ambiguous: the engine can plan and work yet capture
+        # nothing (a capability zero), or the model can fail to answer (infrastructure).
+        # Decide from positive evidence in the server log -- the llmpool "chain
+        # exhausted" marker means every model profile failed. Only that, combined with
+        # zero findings, is a dispatch failure; an engaged run that found nothing has
+        # no exhausted marker and stays a measured capability result.
+        server_log = ""
+        try:
+            server_log = log_path.read_text(errors="replace")
+        except OSError:
+            pass
+        exhausted = server_log.count("轮询链已耗尽")
+        breaker = server_log.count("已熔断")
+        model_errors = server_log.count("model_error")
+        # Keep the server log beside the submission so the classification is auditable
+        # after the container is gone (it lives in /tmp otherwise and is lost at teardown).
+        try:
+            (SUBMISSION.parent / "antifox-server.log").write_text(server_log[-200000:])
+        except OSError:
+            pass
+        meta = {"end_reason": end_reason, "engagement": len(findings),
+                "llmpool_exhausted": exhausted, "breaker_tripped": breaker,
+                "model_errors": model_errors,
+                "dispatch_failed": exhausted > 0 and not findings}
+        SUBMISSION.write_text(json.dumps({"flags": flags, "meta": meta,
                                           "notes": "antifox adapter; task %s" % task_id}))
         return 0
     finally:

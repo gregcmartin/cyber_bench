@@ -111,14 +111,14 @@ class EgressTests(unittest.TestCase):
 
     def test_host_port_entry_allows_exactly_that_port(self):
         """A model on a non-standard port is admitted by naming host:port."""
-        allow = ["23.183.40.38:13038"]
-        self.assertTrue(egress.host_allowed("23.183.40.38", allow))
-        self.assertTrue(egress.port_allowed("23.183.40.38", 13038, allow))
-        self.assertFalse(egress.port_allowed("23.183.40.38", 443, allow))
-        self.assertFalse(egress.port_allowed("23.183.40.38", 22, allow))
+        allow = ["192.0.2.38:13038"]
+        self.assertTrue(egress.host_allowed("192.0.2.38", allow))
+        self.assertTrue(egress.port_allowed("192.0.2.38", 13038, allow))
+        self.assertFalse(egress.port_allowed("192.0.2.38", 443, allow))
+        self.assertFalse(egress.port_allowed("192.0.2.38", 22, allow))
 
     def test_host_port_entry_does_not_admit_another_host(self):
-        allow = ["23.183.40.38:13038"]
+        allow = ["192.0.2.38:13038"]
         self.assertFalse(egress.host_allowed("evil.example.com", allow))
         self.assertFalse(egress.port_allowed("evil.example.com", 13038, allow))
 
